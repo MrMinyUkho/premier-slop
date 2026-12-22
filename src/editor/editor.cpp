@@ -22,7 +22,7 @@ Editor::Editor(EditSession session, int64_t start_at, bool hardware, std::functi
     const Budget b = memory_budget();
     log::info("editor: cache {} MB video, {} MB audio", b.video >> 20, b.audio >> 20);
     video_ = std::make_unique<VideoSource>(session_.path, b.video, hardware, wake);
-    audio_ = std::make_unique<AudioStore>(session_.path, b.audio);
+    audio_ = std::make_unique<AudioStore>(session_.path, b.audio, false, wake);
     output_ = std::make_unique<AudioOutput>(*audio_);
     // The frame can be decoded before the project exists.
     video_->set_target({}, cursor_, false);
@@ -48,7 +48,8 @@ void Editor::project_changed(bool record) {
     if (selected_ && *selected_ >= project().segments.size()) selected_.reset();
     const auto keep = source_to_timeline(project().segments, cursor_);
     if (!keep) cursor_ = timeline_to_source(project().segments, timeline_position());
-    if (playing_) start_playback();  // the same moment has a new place on the timeline
+    // The same moment has a new place on the timeline. A change of the volume does not interrupt.
+    if (playing_ && playing_segments_ != project().segments) start_playback();
 }
 
 // ---------------------------------------------------------------- playback
@@ -56,6 +57,7 @@ void Editor::project_changed(bool record) {
 void Editor::start_playback() {
     position_ = double(timeline_position());
     playing_ = true;
+    playing_segments_ = project().segments;
     clock_running_ = false;
     ticked_ = Clock::now();
     sound_clock_ = has_sound();
@@ -129,6 +131,9 @@ bool Editor::tick() {
         output_->set_plan(build_mix_plan(project(), audio_->streams()));
     }
 
+    const bool more_waveform = ready_ && peaks_seen_ != audio_->peaks_version();
+    peaks_seen_ = audio_->peaks_version();
+
     const auto now = Clock::now();
     if (playing_) {
         const double dt = std::chrono::duration<double, std::micro>(now - ticked_).count();
@@ -173,8 +178,9 @@ bool Editor::tick() {
     exact_ = f.has_value();
     if (playing_ && !f) ++late_;
     if (!f && !playing_) f = video_->nearest(t);
-    if (!f || (frame_ && f->data == frame_->data)) return false;
+    if (!f || (frame_ && f->data == frame_->data)) return more_waveform;
     frame_ = std::move(f);
+    new_frame_ = true;
     if (playing_) ++shown_;
     return true;
 }
@@ -219,6 +225,19 @@ bool Editor::redo() {
     if (drag_ || !session_.history.redo(session_.project)) return false;
     project_changed(false);
     return true;
+}
+
+void Editor::set_track(size_t index, const AudioTrack& track, bool commit) {
+    if (index >= project().tracks.size()) return;
+    session_.project.tracks[index] = track;
+    project_changed(commit);
+}
+
+float Editor::peak(size_t track, int64_t from, int64_t to) const {
+    if (!audio_->opened() || track >= project().tracks.size()) return 0;
+    const auto& s = audio_->streams();
+    const auto it = std::find(s.begin(), s.end(), project().tracks[track].stream_index);
+    return it == s.end() ? 0 : audio_->peak(size_t(it - s.begin()), us_to_samples(from), us_to_samples(to));
 }
 
 void Editor::drag_edge(size_t index, Edge edge, int64_t t) {

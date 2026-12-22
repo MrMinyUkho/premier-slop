@@ -13,6 +13,11 @@
 #include "export/exporter.h"
 
 using namespace ps;
+
+static void read_plain(const AudioReader& r, int track, int64_t pos, int n, float* out) {
+    const std::vector<float> gain(size_t(n), 1.f);
+    r.read_add(track, pos, n, gain.data(), out);
+}
 namespace fs = std::filesystem;
 
 static std::string dir, out_dir;
@@ -99,18 +104,27 @@ static void check_audio(const Project& p, const std::string& file) {
     std::vector<float> want(size_t(n) * 2), got(size_t(n) * 2);
     MixStream m;
     m.render(plan, src, want.data(), n);
-    res.read_add(0, 0, n, 1.f, got.data());
+    read_plain(res, 0, 0, int(n), got.data());
     // The best shift must be zero for the start and for the end: no offset and no drift.
     auto best_shift = [&](int from) {
         double best = -1e30;
         int at = 0;
         for (int d = -1500; d <= 1500; ++d) {
-            double c = 0;
-            for (int i = 0; i < 24000; i += 3) c += want[size_t(from + i) * 2] * got[size_t(std::clamp(from + i + d, 0, n - 1)) * 2];
+            double c = 0, energy = 1e-9;  // normalized: the volume may change inside the window
+            for (int i = 0; i < 24000; i += 3) {
+                const float g = got[size_t(std::clamp(from + i + d, 0, n - 1)) * 2];
+                c += want[size_t(from + i) * 2] * g;
+                energy += g * g;
+            }
+            c /= std::sqrt(energy);
             if (c > best) { best = c; at = d; }
         }
-        double zero = 0;  // a pure tone fits many shifts equally well
-        for (int i = 0; i < 24000; i += 3) zero += want[size_t(from + i) * 2] * got[size_t(from + i) * 2];
+        double zero = 0, energy = 1e-9;  // a pure tone fits many shifts equally well
+        for (int i = 0; i < 24000; i += 3) {
+            zero += want[size_t(from + i) * 2] * got[size_t(from + i) * 2];
+            energy += got[size_t(from + i) * 2] * got[size_t(from + i) * 2];
+        }
+        zero /= std::sqrt(energy);
         return zero > best * 0.9995 ? 0 : at;
     };
     const int a = best_shift(2000), b = best_shift(n - 27000);
@@ -165,6 +179,59 @@ static void test_sources(const std::string& encoder) {
     }
 }
 
+// Only the volume is changed: the video must stay bit for bit the same, the sound must follow the envelope.
+static std::vector<std::pair<int64_t, std::string>> packets(const std::string& path) {
+    std::vector<std::pair<int64_t, std::string>> out;
+    std::string e;
+    auto f = open_input(path, e);
+    CHECK(f != nullptr);
+    if (!f) return out;
+    const int v = av_find_best_stream(f.get(), AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+    Av<AVPacket> p(av_packet_alloc());
+    while (av_read_frame(f.get(), p.get()) >= 0) {
+        if (p->stream_index == v)
+            out.emplace_back(av_rescale_q(p->pts, f->streams[v]->time_base, kMicro) - start_offset(f.get()),
+                             std::string(reinterpret_cast<char*>(p->data), size_t(p->size)));
+        av_packet_unref(p.get());
+    }
+    return out;
+}
+static Project loud_and_quiet(const std::string& path) {
+    Project p = open_project(path);
+    split_at(p, 3'000'000);  // a split alone does not change the picture
+    if (!p.tracks.empty()) {
+        p.tracks[0].gain_db = 8;
+        p.tracks[0].keys = {{1'000'000, 0, Interp::Linear}, {2'000'000, -30, Interp::Linear}, {4'000'000, 3, Interp::Hold}, {6'000'000, -60, Interp::Hold}};
+    }
+    if (p.tracks.size() > 1) p.tracks[1].mute = true;
+    if (p.tracks.size() > 2) p.tracks[2].keys = {{5'000'000, -60, Interp::Hold}, {5'500'000, 18, Interp::Linear}, {8'000'000, -10, Interp::Linear}};
+    return p;
+}
+static void test_copy(const std::string& encoder) {
+    for (const char* file : {"clip1_multitrack.mp4", "clip2_no_audio.mp4", "clip3_vfr.mp4", "clip4_shifted_audio.mkv", "clip6_hevc_21x9.mkv", "clip7_av1.mkv"}) {
+        const Project p = loud_and_quiet(dir + file);
+        const auto t0 = Clock::now();
+        Exporter x({p, out_dir + "copy_" + file + ".mp4", Quality::High, {encoder}}, [] {});
+        CHECK(run(x) == Exporter::State::Done && x.encoder() == kCopyVideo);
+        const auto a = packets(p.source_path), b = packets(x.output());
+        int wrong = 0;
+        double late = 0;
+        for (size_t i = 0; i < std::min(a.size(), b.size()); ++i) {
+            wrong += a[i].second != b[i].second;
+            late = std::max(late, std::abs(double(a[i].first - b[i].first)) / 1000);
+        }
+        std::printf("  %s: %.0f ms, %zu of %zu packets, time error up to %.2f ms\n", file, ms_since(t0), b.size(), a.size(), late);
+        CHECK(a.size() == b.size() && wrong == 0 && late < 0.1);
+        if (!p.tracks.empty()) check_audio(p, x.output());
+    }
+    // The same edits with a cut: encoded video, the same sound chain.
+    Project p = loud_and_quiet(dir + "clip1_multitrack.mp4");
+    CHECK(cut_range(p, 8'000'000, p.duration) && cut_range(p, 1'500'000, 2'500'000));
+    Exporter x({p, out_dir + "cut.mp4", Quality::Medium, {encoder}}, [] {});
+    CHECK(run(x) == Exporter::State::Done && x.encoder() == encoder);
+    check_audio(p, x.output());
+}
+
 static void test_behaviour(const std::string& encoder) {
     // Work on a copy, to be sure that the source is never touched.
     const std::string source = out_dir + "источник 🎬.mp4";
@@ -190,6 +257,7 @@ static void test_behaviour(const std::string& encoder) {
 
     {
         Project whole = open_project(dir + "clip1_multitrack.mp4");
+        CHECK(cut_range(whole, 0, 100'000));  // otherwise the video would just be copied
         Exporter c({whole, out_dir + "cancel.mp4", Quality::High, {encoder}}, [] {});
         while (c.progress() < 0.05 && c.state() == Exporter::State::Running) std::this_thread::sleep_for(std::chrono::milliseconds(2));
         const auto t0 = Clock::now();
@@ -220,6 +288,7 @@ int main(int argc, char** argv) {
     if (list.empty()) return finish("export_tests");
     if (what == "all" || what == "encoders") test_encoders(list);
     if (what == "all" || what == "sources") test_sources(list.front());
+    if (what == "all" || what == "copy") test_copy(list.front());
     if (what == "all" || what == "behaviour") test_behaviour(list.front());
     const int rc = finish(("export_tests " + what).c_str());
     log::shutdown();

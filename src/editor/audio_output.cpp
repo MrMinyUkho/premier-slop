@@ -34,7 +34,8 @@ void AudioOutput::set_plan(MixPlan plan) {
 }
 void AudioOutput::collect() {
     const uint64_t now = plan_uses_.load();
-    std::erase_if(retired_, [&](const auto& r) { return r.second % 2 == 0 || now != r.second; });
+    const MixPlan* held = held_.load();
+    std::erase_if(retired_, [&](const auto& r) { return r.first.get() != held && (r.second % 2 == 0 || now != r.second); });
 }
 
 void AudioOutput::play(int64_t at) {
@@ -82,6 +83,10 @@ void AudioOutput::render(float* out, int n) {
     const bool playing = playing_.load();
     if (command != seen_command_) {
         if (playing) {
+            if (level_ > 0) {
+                std::copy(last_, last_ + 2, tail_);
+                tail_left_ = kSeamFade;
+            }
             stream_.seek(start_at_.load());
             level_ = 0;
         }
@@ -90,6 +95,7 @@ void AudioOutput::render(float* out, int n) {
     const int64_t at = stream_.position();
     if (plan && (playing || level_ > 0)) {
         stream_.render(*plan, reader_, out, n);
+        held_ = plan;
         const float volume = volume_.load();
         for (int i = 0; i < n; ++i) {  // 5 ms ramp, so play and pause do not click
             level_ = std::clamp(level_ + (playing ? 1.f : -1.f) / kSeamFade, 0.f, 1.f);
@@ -99,6 +105,9 @@ void AudioOutput::render(float* out, int n) {
     } else {
         std::fill(out, out + size_t(n) * 2, 0.f);
     }
+    for (int i = 0; i < n && tail_left_ > 0; ++i, --tail_left_)
+        for (int c = 0; c < 2; ++c) out[i * 2 + c] += tail_[c] * float(tail_left_) / kSeamFade;
+    std::copy(out + (n - 1) * 2, out + n * 2, last_);
     ++plan_uses_;
 
     ++clock_seq_;

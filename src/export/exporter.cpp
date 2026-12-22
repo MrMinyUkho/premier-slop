@@ -133,6 +133,115 @@ struct Muxer {
     }
 };
 
+// Errors are texts for the user.
+struct PacketWriter {
+    Muxer& mux;
+    Av<AVPacket> pkt{av_packet_alloc()};
+    std::string error;
+    bool write_failed = false;
+
+    bool write(AVStream* s) {
+        pkt->stream_index = s->index;
+        const int rc = av_interleaved_write_frame(mux.f, pkt.get());
+        if (rc >= 0) return true;
+        write_failed = true;
+        error = "ошибка записи: " + av_error(rc);
+        return false;
+    }
+};
+
+// The mix of all tracks as an AAC stream. The same for copied and for encoded video.
+class AudioPart {
+public:
+    AudioPart(const Project& p, const std::atomic<bool>& cancel)
+        : project_(p), cancel_(cancel), store_(p.source_path, 256u << 20, true) {
+        present_ = !p.tracks.empty() && store_.wait_opened();
+        plan_ = build_mix_plan(p, present_ ? store_.streams() : std::vector<int>{});
+    }
+    bool add_stream(Muxer& mux, std::string& error) {
+        if (!present_) return true;
+        const AVCodec* aac = avcodec_find_encoder(AV_CODEC_ID_AAC);
+        enc_.reset(avcodec_alloc_context3(aac));
+        enc_->sample_fmt = AV_SAMPLE_FMT_FLTP;
+        enc_->sample_rate = kAudioRate;
+        av_channel_layout_default(&enc_->ch_layout, 2);
+        enc_->bit_rate = 192'000;
+        enc_->time_base = {1, kAudioRate};
+        if (mux.f->oformat->flags & AVFMT_GLOBALHEADER) enc_->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+        if (const int rc = avcodec_open2(enc_.get(), aac, nullptr); rc < 0) {
+            error = av_error(rc);
+            return false;
+        }
+        stream_ = avformat_new_stream(mux.f, nullptr);
+        avcodec_parameters_from_context(stream_->codecpar, enc_.get());
+        stream_->time_base = enc_->time_base;
+        return true;
+    }
+    // Writes everything before `end` (timeline samples).
+    bool write_until(int64_t end, PacketWriter& out) {
+        std::vector<float> buffer(2048);
+        while (stream_ && mix_.position() < std::min(end, plan_.length)) {
+            const int64_t at = mix_.position();
+            const int n = int(std::min<int64_t>(1024, plan_.length - at));
+            auto source = [&](int64_t t) { return us_to_samples(timeline_to_source(project_.segments, samples_to_us(t))); };
+            store_.set_cursor(source(at));
+            // The limiter reads ahead, so the data right behind this block is needed as well.
+            for (int64_t a = at; a < at + n + 1024; a += 512)
+                if (!store_.wait_loaded(source(a), source(a) + 1024, cancel_)) {
+                    out.error = "не удалось прочитать звук";
+                    return false;
+                }
+            mix_.render(plan_, store_, buffer.data(), n);
+            Av<AVFrame> f(av_frame_alloc());
+            f->format = AV_SAMPLE_FMT_FLTP;
+            f->sample_rate = kAudioRate;
+            f->nb_samples = n;
+            av_channel_layout_default(&f->ch_layout, 2);
+            if (av_frame_get_buffer(f.get(), 0) < 0) return false;
+            f->pts = at;
+            for (int c = 0; c < 2; ++c) {
+                auto* d = reinterpret_cast<float*>(f->data[c]);
+                for (int i = 0; i < n; ++i) d[i] = buffer[size_t(i * 2 + c)];
+            }
+            if (!encode(f.get(), out)) return false;
+        }
+        return true;
+    }
+    bool finish(PacketWriter& out) { return write_until(plan_.length, out) && (!stream_ || encode(nullptr, out)); }
+
+private:
+    bool encode(const AVFrame* f, PacketWriter& out) {
+        int rc = avcodec_send_frame(enc_.get(), f);
+        while (rc >= 0) {
+            rc = avcodec_receive_packet(enc_.get(), out.pkt.get());
+            if (rc == AVERROR(EAGAIN) || rc == AVERROR_EOF) return true;
+            if (rc < 0) break;
+            av_packet_rescale_ts(out.pkt.get(), enc_->time_base, stream_->time_base);
+            if (!out.write(stream_)) return false;
+        }
+        out.error = av_error(rc);
+        return false;
+    }
+
+    const Project& project_;
+    const std::atomic<bool>& cancel_;
+    AudioStore store_;
+    MixPlan plan_;
+    MixStream mix_;
+    bool present_ = false;
+    Av<AVCodecContext> enc_;
+    AVStream* stream_ = nullptr;
+};
+
+int open_output(Muxer& mux) {
+    AVDictionary* opts = nullptr;
+    av_dict_set(&opts, "movflags", "+faststart", 0);
+    int rc = avio_open(&mux.f->pb, mux.f->url, AVIO_FLAG_WRITE);
+    if (rc >= 0) rc = avformat_write_header(mux.f, &opts);
+    av_dict_free(&opts);
+    return rc;
+}
+
 }  // namespace
 
 std::string default_export_path(const std::string& source) {
@@ -157,7 +266,18 @@ void Exporter::run() {
     const std::string temp = free_name(job_.output + ".part");
     Result r = Result::Failed;
     std::string error = "нет подходящего энкодера";
-    for (size_t i = 0; i < job_.encoders.size(); ++i) {
+    bool encode = true;
+    if (keeps_whole_video(job_.project)) {
+        {
+            std::lock_guard l(m_);
+            encoder_ = kCopyVideo;
+        }
+        wake_();
+        r = copy_video(temp, error);
+        encode = r == Result::EncoderFailed;
+        if (encode) log::warn("export: the video cannot be copied: {}", error);
+    }
+    for (size_t i = 0; encode && i < job_.encoders.size(); ++i) {
         const EncoderSpec* spec = find_encoder(job_.encoders[i]);
         if (!spec) continue;
         {
@@ -207,9 +327,7 @@ Exporter::Result Exporter::attempt(const EncoderSpec& spec, const std::string& t
         error = "в файле нет видео";
         return Result::Failed;
     }
-    AudioStore audio(p.source_path, 256u << 20, true);
-    const bool has_audio = !p.tracks.empty() && audio.wait_opened();
-    const MixPlan plan = build_mix_plan(p, has_audio ? audio.streams() : std::vector<int>{});
+    AudioPart audio(p, cancel_);
 
     // Time base: a hundredth of a frame. Rounded source timestamps are put back on the frame grid,
     // so a constant frame rate stays constant; a variable one keeps its own times.
@@ -252,101 +370,44 @@ Exporter::Result Exporter::attempt(const EncoderSpec& spec, const std::string& t
                                                           AV_PKT_DATA_DISPLAYMATRIX, m->size, 0))
             std::copy(m->data, m->data + m->size, o->data);
 
-    Av<AVCodecContext> aenc;
-    AVStream* as = nullptr;
-    Av<AVFrame> aframe;
-    if (has_audio) {
-        const AVCodec* aac = avcodec_find_encoder(AV_CODEC_ID_AAC);
-        aenc.reset(avcodec_alloc_context3(aac));
-        aenc->sample_fmt = AV_SAMPLE_FMT_FLTP;
-        aenc->sample_rate = kAudioRate;
-        av_channel_layout_default(&aenc->ch_layout, 2);
-        aenc->bit_rate = 192'000;
-        aenc->time_base = {1, kAudioRate};
-        if (global) aenc->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
-        if ((rc = avcodec_open2(aenc.get(), aac, nullptr)) < 0) { error = av_error(rc); return Result::Failed; }
-        as = avformat_new_stream(mux.f, nullptr);
-        avcodec_parameters_from_context(as->codecpar, aenc.get());
-        as->time_base = aenc->time_base;
-    }
-    AVDictionary* opts = nullptr;
-    av_dict_set(&opts, "movflags", "+faststart", 0);
-    rc = avio_open(&mux.f->pb, mux.f->url, AVIO_FLAG_WRITE);
-    if (rc >= 0) rc = avformat_write_header(mux.f, &opts);
-    av_dict_free(&opts);
-    if (rc < 0) {
+    if (!audio.add_stream(mux, error)) return Result::Failed;
+    if ((rc = open_output(mux)) < 0) {
         error = "нет доступа на запись: " + av_error(rc);
         return Result::Failed;
     }
 
     // ---- encoding
-    Av<AVPacket> pkt(av_packet_alloc());
-    bool write_failed = false;
+    PacketWriter out{mux};
+    AVPacket* pkt = out.pkt.get();
     // Quick Sync derives DTS from the nominal frame rate, which breaks with a variable one. Frames
     // are sent in display order, so the time of the frame sent N frames earlier is a valid DTS.
     const bool own_dts = std::string_view(spec.name) == "h264_qsv";
     std::deque<int64_t> sent;
     int64_t first_dts = 0, packets = 0;
-    auto encode = [&](AVCodecContext* c, AVStream* s, const AVFrame* f) {
-        int r = avcodec_send_frame(c, f);
+    auto encode = [&](const AVFrame* f) {
+        int r = avcodec_send_frame(venc.get(), f);
         while (r >= 0) {
-            r = avcodec_receive_packet(c, pkt.get());
+            r = avcodec_receive_packet(venc.get(), pkt);
             if (r == AVERROR(EAGAIN) || r == AVERROR_EOF) return true;
             if (r < 0) break;
-            if (s == vs) {
-                if (!pkt->duration) pkt->duration = per_frame;
-                if (own_dts && packets < kQsvBFrames) {
-                    if (!packets) first_dts = sent.front() - kQsvBFrames * per_frame;
-                    pkt->dts = first_dts + packets * per_frame;
-                } else if (own_dts) {
-                    pkt->dts = sent.front();
-                    sent.pop_front();
-                }
-                ++packets;
+            if (!pkt->duration) pkt->duration = per_frame;
+            if (own_dts && packets < kQsvBFrames) {
+                if (!packets) first_dts = sent.front() - kQsvBFrames * per_frame;
+                pkt->dts = first_dts + packets * per_frame;
+            } else if (own_dts) {
+                pkt->dts = sent.front();
+                sent.pop_front();
             }
-            av_packet_rescale_ts(pkt.get(), c->time_base, s->time_base);
-            pkt->stream_index = s->index;
-            if (const int e = av_interleaved_write_frame(mux.f, pkt.get()); e < 0) {
-                write_failed = true;
-                error = "ошибка записи: " + av_error(e);
-                return false;
-            }
+            ++packets;
+            av_packet_rescale_ts(pkt, venc->time_base, vs->time_base);
+            if (!out.write(vs)) return false;
         }
-        error = av_error(r);
+        out.error = av_error(r);
         return false;
     };
-
-    MixStream mix;
-    std::vector<float> buffer(2048);
-    auto audio_until = [&](int64_t end) {  // timeline samples
-        while (as && mix.position() < std::min(end, plan.length)) {
-            const int n = int(std::min<int64_t>(1024, plan.length - mix.position()));
-            // The limiter reads ahead, so the data right behind this block is needed as well.
-            const int64_t from = us_to_samples(timeline_to_source(p.segments, samples_to_us(mix.position())));
-            audio.set_cursor(from);
-            for (int64_t a = mix.position(); a < mix.position() + n + 1024; a += 512) {
-                const int64_t src = us_to_samples(timeline_to_source(p.segments, samples_to_us(a)));
-                if (!audio.wait_loaded(src, src + 1024, cancel_)) {
-                    error = "не удалось прочитать звук";
-                    return false;
-                }
-            }
-            const int64_t at = mix.position();
-            mix.render(plan, audio, buffer.data(), n);
-            aframe.reset(av_frame_alloc());
-            aframe->format = AV_SAMPLE_FMT_FLTP;
-            aframe->sample_rate = kAudioRate;
-            aframe->nb_samples = n;
-            av_channel_layout_default(&aframe->ch_layout, 2);
-            if (av_frame_get_buffer(aframe.get(), 0) < 0) return false;
-            aframe->pts = at;
-            for (int c = 0; c < 2; ++c) {
-                auto* d = reinterpret_cast<float*>(aframe->data[c]);
-                for (int i = 0; i < n; ++i) d[i] = buffer[size_t(i * 2 + c)];
-            }
-            if (!encode(aenc.get(), as, aframe.get())) return false;
-        }
-        return true;
+    auto failed = [&](Result r) {
+        error = out.error;
+        return cancel_ ? Result::Cancelled : out.write_failed ? Result::Failed : r;
     };
 
     Av<SwsContext> sws;
@@ -378,23 +439,118 @@ Exporter::Result Exporter::attempt(const EncoderSpec& spec, const std::string& t
         f->duration = 0;
         f->pict_type = AV_PICTURE_TYPE_NONE;  // the source's key frames mean nothing here
         f->flags &= ~AV_FRAME_FLAG_KEY;
-        if (!encode(venc.get(), vs, f.get())) return write_failed ? Result::Failed : Result::EncoderFailed;
+        if (!encode(f.get())) return failed(Result::EncoderFailed);
         last = pts;
         ++frames;
-        if (!audio_until(us_to_samples(item->time))) return cancel_ ? Result::Cancelled : Result::Failed;
+        if (!audio.write_until(us_to_samples(item->time), out)) return failed(Result::Failed);
         const double done = double(item->time) / double(std::max<int64_t>(1, length));
         if (int(done * 200) != int(progress_ * 200)) wake_();
         progress_ = done;
     }
     if (cancel_) return Result::Cancelled;
     if (const std::string e = feed.error(); !e.empty()) { error = e; return Result::Failed; }
-    if (!encode(venc.get(), vs, nullptr)) return write_failed ? Result::Failed : Result::EncoderFailed;
-    if (!audio_until(plan.length)) return cancel_ ? Result::Cancelled : Result::Failed;
-    if (as && !encode(aenc.get(), as, nullptr)) return Result::Failed;
+    if (!encode(nullptr)) return failed(Result::EncoderFailed);
+    if (!audio.finish(out)) return failed(Result::Failed);
     rc = av_write_trailer(mux.f);
     if (rc >= 0) rc = avio_closep(&mux.f->pb);
     if (rc < 0) { error = "ошибка записи: " + av_error(rc); return Result::Failed; }
     log::info("export: {} frames, {:.3f} s", frames, double(length) / 1e6);
+    progress_ = 1;
+    return Result::Ok;
+}
+
+// Only the sound was changed: the video packets go to the new file as they are.
+// EncoderFailed means "not possible for this file", the video is encoded then.
+Exporter::Result Exporter::copy_video(const std::string& temp, std::string& error) {
+    const Project& p = job_.project;
+    const int64_t length = timeline_length(p.segments);
+    auto in = open_input(p.source_path, error);
+    if (!in) return Result::Failed;
+    const int v = av_find_best_stream(in.get(), AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+    if (v < 0) { error = "в файле нет видео"; return Result::Failed; }
+    AVStream* src = in->streams[v];
+    const AVCodecID id = src->codecpar->codec_id;
+    if (id != AV_CODEC_ID_H264 && id != AV_CODEC_ID_HEVC && id != AV_CODEC_ID_AV1) {
+        error = "формат видео не для копирования в MP4";
+        return Result::EncoderFailed;
+    }
+    for (unsigned i = 0; i < in->nb_streams; ++i) if (int(i) != v) in->streams[i]->discard = AVDISCARD_ALL;
+
+    Muxer mux;
+    int rc = avformat_alloc_output_context2(&mux.f, nullptr, "mp4", ("file:" + temp).c_str());
+    if (rc < 0) { error = av_error(rc); return Result::Failed; }
+    AVStream* vs = avformat_new_stream(mux.f, nullptr);
+    if ((rc = avcodec_parameters_copy(vs->codecpar, src->codecpar)) < 0) { error = av_error(rc); return Result::Failed; }
+    vs->codecpar->codec_tag = id == AV_CODEC_ID_HEVC ? MKTAG('h', 'v', 'c', '1') : 0;  // hev1 does not play everywhere
+    vs->time_base = src->time_base;
+    vs->avg_frame_rate = src->avg_frame_rate;
+    vs->sample_aspect_ratio = src->sample_aspect_ratio;
+    AudioPart audio(p, cancel_);
+    if (!audio.add_stream(mux, error)) return Result::Failed;
+    if ((rc = open_output(mux)) < 0) { error = av_error(rc); return Result::EncoderFailed; }
+
+    PacketWriter out{mux};
+    AVPacket* pkt = out.pkt.get();
+    const int64_t offset = av_rescale_q(start_offset(in.get()), kMicro, src->time_base);
+    int64_t packets = 0;
+    auto write = [&](int64_t& at) {
+        pkt->pts -= offset;
+        pkt->dts -= offset;
+        pkt->pos = -1;
+        at = av_rescale_q(pkt->dts, src->time_base, kMicro);
+        av_packet_rescale_ts(pkt, src->time_base, vs->time_base);
+        ++packets;
+        return out.write(vs);
+    };
+    // MKV has no DTS for the first packets of a stream with B-frames. They are counted back from the
+    // first known one, a frame at a time.
+    std::vector<Av<AVPacket>> waiting;
+    const AVRational fps = av_guess_frame_rate(in.get(), src, nullptr);
+    const int64_t frame = fps.num > 0 && fps.den > 0 ? std::max<int64_t>(1, av_rescale_q(1, av_inv_q(fps), src->time_base)) : 1;
+    while ((rc = av_read_frame(in.get(), pkt)) >= 0) {
+        if (cancel_) return Result::Cancelled;
+        if (pkt->stream_index != v) { av_packet_unref(pkt); continue; }
+        // Frames hidden by the source's edit list would become part of the new file.
+        if ((pkt->flags & (AV_PKT_FLAG_DISCARD | AV_PKT_FLAG_CORRUPT)) || pkt->pts == AV_NOPTS_VALUE ||
+            (pkt->dts == AV_NOPTS_VALUE && (packets || waiting.size() >= 32))) {
+            error = "в файле есть скрытые или повреждённые кадры";
+            return Result::EncoderFailed;
+        }
+        if (pkt->dts == AV_NOPTS_VALUE) {
+            waiting.emplace_back(av_packet_alloc());
+            av_packet_move_ref(waiting.back().get(), pkt);
+            continue;
+        }
+        int64_t at = 0;
+        if (!waiting.empty()) {
+            Av<AVPacket> current(av_packet_alloc());
+            av_packet_move_ref(current.get(), pkt);
+            for (size_t i = 0; i < waiting.size(); ++i) {
+                av_packet_move_ref(pkt, waiting[i].get());
+                pkt->dts = current->dts - int64_t(waiting.size() - i) * frame;
+                if (!write(at)) { error = out.error; return Result::EncoderFailed; }
+            }
+            waiting.clear();
+            av_packet_move_ref(pkt, current.get());
+        }
+        if (!write(at)) { error = out.error; return Result::EncoderFailed; }
+        if (!audio.write_until(us_to_samples(at), out)) {
+            error = out.error;
+            return cancel_ ? Result::Cancelled : Result::Failed;
+        }
+        const double done = std::clamp(double(at) / double(std::max<int64_t>(1, length)), 0.0, 1.0);
+        if (int(done * 200) != int(progress_ * 200)) wake_();
+        progress_ = done;
+    }
+    if (rc != AVERROR_EOF || !packets) { error = av_error(rc); return Result::EncoderFailed; }
+    if (!audio.finish(out)) {
+        error = out.error;
+        return cancel_ ? Result::Cancelled : Result::Failed;
+    }
+    rc = av_write_trailer(mux.f);
+    if (rc >= 0) rc = avio_closep(&mux.f->pb);
+    if (rc < 0) { error = "ошибка записи: " + av_error(rc); return Result::Failed; }
+    log::info("export: {} packets copied, {:.3f} s", packets, double(length) / 1e6);
     progress_ = 1;
     return Result::Ok;
 }

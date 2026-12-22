@@ -11,4 +11,10 @@ std::string build_mix_graph(const std::vector<int64_t>& ids) {
     g += std::format("amix=inputs={}:normalize=0,alimiter=limit=0.891:level=0:latency=1[ao]", ids.size());
     return g;
 }
+
+std::string track_label(size_t index, std::string name) {
+    if (name == "SoundHandler" || name == "Core Media Audio") name.clear();
+    const std::string number = std::format("Дорожка {}", index + 1);
+    return name.empty() ? number : std::format("{}: {}", number, name);
+}
 }  // namespace ps

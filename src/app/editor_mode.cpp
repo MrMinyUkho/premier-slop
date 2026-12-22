@@ -50,7 +50,7 @@ double EditorMode::leave() {
 }
 
 Renderer::Rect EditorMode::video_area(int w, int h) const {
-    return {0, 0, float(w), std::max(1.f, float(h) - ui_.height())};
+    return {0, 0, float(w), std::max(1.f, float(h) - ui_.height(editor_ && editor_->ready() ? editor_->project().tracks.size() : 0, float(h)))};
 }
 
 bool EditorMode::tick() {
@@ -68,10 +68,10 @@ bool EditorMode::tick() {
     }
     if (!editor_) return false;
 
-    if (editor_->tick()) {
+    redraw |= editor_->tick();
+    if (editor_->take_new_frame()) {
         const AVFrame& f = *editor_->frame()->data;
         if (!renderer_.upload(f, editor_->video().info().rotation)) log::error("editor: the frame was not uploaded");
-        redraw = true;
     }
     if (editor_->frame_is_exact()) {
         if (first_frame_pending_) {
@@ -104,7 +104,9 @@ void EditorMode::draw_ui() {
     const EditorActions a = ui_.draw({editor_->project(), editor_->ready(), editor_->cursor(),
                                       editor_->playing(), editor_->can_undo(),
                                       editor_->can_redo(), editor_->selected(), encoders_, settings_.encoder,
-                                      settings_.quality, export_view_});
+                                      settings_.quality, export_view_, editor_->video().opened() ? editor_->video().info().audio_names : std::vector<std::string>{},
+                                      [this](size_t t, int64_t from, int64_t to) { return editor_->peak(t, from, to); }});
+    if (a.track) apply_track(*a.track, a.commit_track);
     if (a.toggle_play) editor_->toggle_play();
     if (a.split && editor_->split()) log_edit("split");
     if (a.remove && editor_->remove_selected()) log_edit("remove");
@@ -133,6 +135,13 @@ void EditorMode::draw_ui() {
     if (a.exit) exit_ = true;
 }
 
+void EditorMode::apply_track(const EditorActions::TrackEdit& e, bool commit) {
+    editor_->set_track(e.index, e.track, commit);
+    if (commit)
+        log::info("editor: track {}: {:.1f} dB, {} keys{}{}", e.index + 1, e.track.gain_db, e.track.keys.size(),
+                  e.track.mute ? ", mute" : "", e.track.solo ? ", solo" : "");
+}
+
 bool EditorMode::key(int code, bool shift, bool ctrl, bool repeat) {
     if (!editor_) return false;
     if (ctrl) {
@@ -157,7 +166,17 @@ bool EditorMode::key(int code, bool shift, bool ctrl, bool repeat) {
         case SDL_SCANCODE_HOME: if (!s.empty()) editor_->seek(s.front().src_in); sought(); return true;
         case SDL_SCANCODE_END: if (!s.empty()) editor_->seek(s.back().src_out); sought(); return true;
         case SDL_SCANCODE_S: if (!repeat && editor_->split()) log_edit("split"); return true;
-        case SDL_SCANCODE_DELETE: if (!repeat && editor_->remove_selected()) log_edit("remove"); return true;
+        case SDL_SCANCODE_K:
+            if (repeat || !editor_->ready()) return true;
+            if (const auto e = ui_.add_key(editor_->project(), editor_->cursor())) apply_track(*e, true);
+            return true;
+        case SDL_SCANCODE_DELETE:
+            if (repeat) return true;
+            if (const auto e = ui_.delete_key(editor_->project())) {
+                apply_track(*e, true);
+                return true;
+            }
+            if ( editor_->remove_selected()) log_edit("remove"); return true;
         case SDL_SCANCODE_I: if (!repeat && editor_->trim_before()) log_edit("trim before"); return true;
         case SDL_SCANCODE_O: if (!repeat && editor_->trim_after()) log_edit("trim after"); return true;
         case SDL_SCANCODE_E: if (!repeat) exit_ = true; return true;
@@ -202,7 +221,9 @@ void EditorMode::update_export() {
     if (v.state != ExportView::State::Running) return;
     v.progress = exporter_->progress();
     v.note = exporter_->note();
-    if (const EncoderSpec* e = find_encoder(exporter_->encoder())) v.encoder = e->label;
+    const std::string name = exporter_->encoder();
+    if (const EncoderSpec* e = find_encoder(name)) v.encoder = e->label;
+    else if (name == kCopyVideo) v.encoder = "видео без перекодирования";
     switch (exporter_->state()) {
         case Exporter::State::Running: break;
         case Exporter::State::Done:

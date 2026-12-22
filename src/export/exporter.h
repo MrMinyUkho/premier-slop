@@ -11,6 +11,8 @@
 
 namespace ps {
 
+constexpr const char* kCopyVideo = "copy";  // reported instead of an encoder name
+
 struct ExportJob {
     Project project;
     std::string output;                  // if the name is taken, a number is added
@@ -41,6 +43,7 @@ public:
 private:
     enum class Result { Ok, Cancelled, EncoderFailed, Failed };
     void run();
+    Result copy_video(const std::string& temp, std::string& error);
     Result attempt(const EncoderSpec& spec, const std::string& temp, std::string& error);
 
     ExportJob job_;

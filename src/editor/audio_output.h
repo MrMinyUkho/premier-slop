@@ -36,10 +36,13 @@ private:
     const AudioReader& reader_;
     MixStream stream_;                                // callback only
     uint64_t seen_command_ = 0;                       // callback only
+    float last_[2] = {}, tail_[2] = {};               // callback only: fades out what a seek interrupts
+    int tail_left_ = 0;
     float level_ = 0;                                 // callback only: ramp for pause and play
 
     std::atomic<const MixPlan*> plan_{nullptr};
     std::atomic<uint64_t> plan_uses_{0};              // odd while the callback is inside
+    std::atomic<const MixPlan*> held_{nullptr};       // the mixer blends from this plan to the next one
     std::unique_ptr<const MixPlan> current_;
     std::vector<std::pair<std::unique_ptr<const MixPlan>, uint64_t>> retired_;
 

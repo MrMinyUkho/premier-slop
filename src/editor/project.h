@@ -16,10 +16,28 @@ struct Segment {
 };
 using Segments = std::vector<Segment>;
 
+enum class Interp { Hold, Linear };
+constexpr float kMinDb = -60.f, kMaxDb = 20.f;   // kMinDb is silence
+struct GainKey {
+    int64_t t = 0;                               // source time
+    float db = 0.f;
+    Interp interp = Interp::Linear;              // until the next key
+    bool operator==(const GainKey&) const = default;
+};
+using GainKeys = std::vector<GainKey>;           // ascending by time, times are unique
+
+// The envelope is interpolated in dB; before the first and after the last key it stays constant.
+float envelope_db(const GainKeys& keys, int64_t t);
+// Adds a key or replaces the one at the same place. Returns its index.
+size_t set_key(GainKeys& keys, const GainKey& key);
+// The key stays between its neighbours, inside [0, duration] and inside the range of levels.
+void move_key(GainKeys& keys, size_t index, int64_t t, float db, int64_t duration);
+
 struct AudioTrack {
     int stream_index = 0;
     bool mute = false, solo = false;
-    float gain_db = 0.f;
+    float gain_db = 0.f;                         // of the whole track
+    GainKeys keys;
     bool operator==(const AudioTrack&) const = default;
 };
 
@@ -55,6 +73,8 @@ enum class Edge { In, Out };
 // Moves one edge; it stops at the neighbouring segment, so removed material can be brought back.
 bool move_edge(Project& p, size_t index, Edge edge, int64_t source_t);
 bool is_edited(const Project& p);
+// True if the picture is the whole source: nothing is removed, splits do not count.
+bool keeps_whole_video(const Project& p);
 
 // Undo and redo by whole snapshots: a project is tiny.
 class History {

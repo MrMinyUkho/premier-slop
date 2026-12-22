@@ -1,6 +1,7 @@
 #include "editor/audio_store.h"
 
 #include <algorithm>
+#include <cmath>
 #include <map>
 
 #include "app/log.h"
@@ -13,8 +14,8 @@ constexpr int64_t kSlice = kAudioRate;            // frames
 constexpr AVRational kSampleBase{1, kAudioRate};
 }
 
-AudioStore::AudioStore(std::string path, size_t limit_bytes, bool sequential)
-    : path_(std::move(path)), limit_(limit_bytes), sequential_(sequential), thread_([this] { run(); }) {}
+AudioStore::AudioStore(std::string path, size_t limit_bytes, bool sequential, std::function<void()> wake)
+    : path_(std::move(path)), limit_(limit_bytes), sequential_(sequential), wake_(std::move(wake)), thread_([this] { run(); }) {}
 
 AudioStore::~AudioStore() {
     {
@@ -42,7 +43,7 @@ void AudioStore::set_cursor(int64_t frame) {
     cv_.notify_all();
 }
 
-void AudioStore::read_add(int track, int64_t pos, int n, float gain, float* out) const {
+void AudioStore::read_add(int track, int64_t pos, int n, const float* gain, float* out) const {
     if (!opened()) return;
     readers_.fetch_add(1);  // from here on the loader does not free slices
     while (n > 0) {
@@ -52,10 +53,14 @@ void AudioStore::read_add(int track, int64_t pos, int n, float gain, float* out)
         if (pos >= 0 && k < slices_count_)
             if (const float* s = slices_[size_t(k)].load()) {
                 s += (track * kSlice + at) * 2;
-                for (int i = 0; i < m * 2; ++i) out[i] += s[i] * gain;
+                for (int i = 0; i < m; ++i) {
+                    out[i * 2] += s[i * 2] * gain[i];
+                    out[i * 2 + 1] += s[i * 2 + 1] * gain[i];
+                }
             }
         pos += m;
         out += m * 2;
+        gain += m;
         n -= m;
     }
     readers_.fetch_sub(1);
@@ -111,7 +116,40 @@ void AudioStore::drop_outside_window() {
     for (float* p : old) delete[] p;
 }
 
+void AudioStore::measure(int64_t k, const float* data) {
+    if (sequential_ || k >= slices_count_ || measured_[size_t(k)].load()) return;
+    for (size_t t = 0; t < streams_.size(); ++t) {
+        const float* s = data + int64_t(t) * kSlice * 2;
+        for (int64_t c = 0; c < kSlice / kCoarse; ++c) {
+            float top = 0;
+            for (int64_t f = 0; f < kCoarse / kFine; ++f) {
+                float v = 0;
+                for (int i = 0; i < kFine * 2; ++i) v = std::max(v, std::abs(*s++));
+                fine_[t][size_t((k * kSlice + c * kCoarse) / kFine + f)] = v;
+                top = std::max(top, v);
+            }
+            coarse_[t][size_t(k * kSlice / kCoarse + c)] = top;
+        }
+    }
+    measured_[size_t(k)] = true;
+    ++peaks_version_;
+    if (wake_) wake_();
+}
+
+float AudioStore::peak(size_t track, int64_t from, int64_t to) const {
+    if (!opened() || sequential_ || track >= streams_.size()) return 0;
+    const int64_t step = to - from >= 2 * kCoarse ? kCoarse : kFine;
+    const auto& values = step == kCoarse ? coarse_[track] : fine_[track];
+    float v = 0;
+    const int64_t end = std::min<int64_t>((std::max(to, from + 1) + step - 1) / step, int64_t(values.size()));
+    for (int64_t i = std::max<int64_t>(0, from / step); i < end; ++i)
+        if (measured_[size_t(i * step / kSlice)].load(std::memory_order_acquire)) v = std::max(v, values[size_t(i)]);
+    return v;
+}
+
 void AudioStore::publish(int64_t k, std::unique_ptr<float[]> data) {
+    measure(k, data.get());
+    if (only_measure_) return;
     if (k < slices_count_ && !slices_[size_t(k)].load()) slices_[size_t(k)].store(data.release());
     cv_.notify_all();
 }
@@ -172,6 +210,11 @@ struct AudioStore::Loader {
         const int64_t duration = format->duration == AV_NOPTS_VALUE ? 0 : format->duration;
         store.slices_count_ = us_to_samples(duration) / kSlice + 2;
         store.slices_ = std::make_unique<std::atomic<float*>[]>(size_t(store.slices_count_));
+        if (!store.sequential_) {
+            store.measured_ = std::make_unique<std::atomic<bool>[]>(size_t(store.slices_count_));
+            store.fine_.assign(tracks.size(), std::vector<float>(size_t(store.slices_count_ * kSlice / kFine)));
+            store.coarse_.assign(tracks.size(), std::vector<float>(size_t(store.slices_count_ * kSlice / kCoarse)));
+        }
         return true;
     }
 
@@ -336,8 +379,10 @@ void AudioStore::run() {
     }
     cv_.notify_all();
     bool logged = false;
+    int64_t unmeasured = 0;
     while (!stop_) {
         int64_t want, first, last;
+        only_measure_ = false;
         {
             std::unique_lock lock(m_);
             want = next_slice();
@@ -347,14 +392,20 @@ void AudioStore::run() {
                     logged = complete_ = true;
                     log::perf("editor: {} audio tracks, {} s, loaded in {:.0f} ms", streams_.size(), slices_count_, ms_since(t0));
                 }
-                cv_.wait(lock);
-                continue;
+                // The window is ready: the rest of a long file is only needed for the waveform.
+                while (!sequential_ && unmeasured < slices_count_ && measured_[size_t(unmeasured)]) ++unmeasured;
+                if (sequential_ || unmeasured >= slices_count_) {
+                    cv_.wait(lock);
+                    continue;
+                }
+                want = unmeasured;
+                only_measure_ = true;
             }
         }
         drop_outside_window();
         // Reading on is cheaper than seeking when the wanted slice is close.
         if (l.end || want < l.next || want > l.next + 5) l.seek(want);
-        for (int i = 0; i < 32 && !l.end && !stop_ && !slices_[size_t(want)].load(); ++i) l.step();
+        for (int i = 0; i < 32 && !l.end && !stop_ && !(only_measure_ ? measured_[size_t(want)].load() : slices_[size_t(want)].load() != nullptr); ++i) l.step();
     }
 }
 

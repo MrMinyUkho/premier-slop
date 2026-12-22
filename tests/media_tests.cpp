@@ -13,6 +13,11 @@
 
 using namespace ps;
 
+static void read_plain(const AudioReader& r, int track, int64_t pos, int n, float* out) {
+    const std::vector<float> gain(size_t(n), 1.f);
+    r.read_add(track, pos, n, gain.data(), out);
+}
+
 static std::string dir;
 
 static std::vector<int64_t> all_pts(const std::string& file, bool hw) {
@@ -73,7 +78,7 @@ static void test_cut_prefetch() {
 
 static double tone(const AudioStore& a, int track, int64_t from, double hz) {
     std::vector<float> b(9600 * 2);
-    a.read_add(track, from, 9600, 1.f, b.data());
+    read_plain(a, track, from, int(9600), b.data());
     double re = 0, im = 0;
     for (int i = 0; i < 9600; ++i) {
         const double w = 2 * 3.14159265358979 * hz * i / kAudioRate;
@@ -102,8 +107,8 @@ static void test_audio() {
             w.set_cursor(pos);
             CHECK(w.wait_loaded(pos, pos + 4800, never));
             std::vector<float> x(9600), y(9600);
-            a.read_add(1, pos, 4800, 1.f, x.data());
-            w.read_add(1, pos, 4800, 1.f, y.data());
+            read_plain(a, 1, pos, int(4800), x.data());
+            read_plain(w, 1, pos, int(4800), y.data());
             double diff = 0;
             for (size_t i = 0; i < x.size(); ++i) diff = std::max(diff, double(std::abs(x[i] - y[i])));
             if (pos == 0) {  // the first sample of a 440 Hz sine starting at zero
@@ -115,12 +120,23 @@ static void test_audio() {
             CHECK(diff <= 1e-3);
         }
         CHECK(!w.loaded(0, 100) || !w.loaded(1'400'000, 1'400'100));  // old parts were freed
+
+        // The waveform covers the whole file even if only a part of it is in memory.
+        const auto t1 = Clock::now();
+        while (!(a.peaks_complete() && w.peaks_complete()) && ms_since(t1) < 5000) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        CHECK(a.peaks_complete() && w.peaks_complete() && !w.complete());
+        for (size_t t = 0; t < 3; ++t)
+            for (int64_t p : {0, 48'000 * 7, 48'000 * 21, 48'000 * 29}) {
+                CHECK(std::abs(a.peak(t, p, p + 480) - 0.088f) < 0.02f && std::abs(a.peak(t, p, p + 96'000) - 0.088f) < 0.02f);
+                CHECK(std::abs(a.peak(t, p, p + 480) - w.peak(t, p, p + 480)) < 0.004f);
+            }
+        CHECK(a.peak(0, 48'000 * 40, 48'000 * 41) == 0 && a.peak(9, 0, 100) == 0);
     }
     {
         AudioStore a(dir + "clip4_shifted_audio.mkv", 1u << 30);  // the second track starts at 2 s
         CHECK(a.wait_opened() && a.wait_loaded(0, 9 * kAudioRate, never));
         std::vector<float> b(3 * 48000 * 2);
-        a.read_add(1, 0, 3 * 48000, 1.f, b.data());
+        read_plain(a, 1, 0, int(3 * 48000), b.data());
         int first = 0;
         while (first < 3 * 48000 && std::abs(b[size_t(first) * 2]) < 0.01f) ++first;
         std::printf("  shifted track starts at %.4f s\n", first / 48000.0);

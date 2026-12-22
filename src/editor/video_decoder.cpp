@@ -5,6 +5,7 @@
 #include <mutex>
 
 #include "app/log.h"
+#include "viewer/audio_graph.h"
 
 namespace ps {
 
@@ -73,7 +74,13 @@ bool VideoDecoder::open(const std::string& path, bool hardware, std::string& err
     info_ = {};
     info_.duration = f->duration == AV_NOPTS_VALUE ? 0 : f->duration;
     for (unsigned i = 0; i < f->nb_streams; ++i)
-        if (f->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) info_.audio_streams.push_back(int(i));
+        if (f->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
+            const AVDictionary* m = f->streams[i]->metadata;
+            const AVDictionaryEntry* e = av_dict_get(m, "title", nullptr, 0);
+            if (!e || !*e->value) e = av_dict_get(m, "handler_name", nullptr, 0);
+            info_.audio_names.push_back(track_label(info_.audio_streams.size(), e ? e->value : ""));
+            info_.audio_streams.push_back(int(i));
+        }
     const int v = av_find_best_stream(f, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
     if (v < 0) return true;  // sound only
     video_ = f->streams[v];

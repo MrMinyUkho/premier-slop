@@ -72,6 +72,14 @@ try {
         Check '15 s, 900 frames' ($frames.Groups[1].Value -eq '900' -and $info -match 'Duration: 00:00:15\.0') ($frames.Value + ' ' + [regex]::Match($info, 'Duration: [\d:.]+').Value)
     }
     Check 'the source is unchanged' ((Get-FileHash "$work\$Clip").Hash -eq $hash)
+    # Volume only: undo all cuts, add a key on the first track, export again. The video must be copied.
+    foreach ($i in 1..12) { Key 0x5A 60 -Ctrl }
+    Check 'all cuts are undone' ((Last-Edit).Value -match 'undo: 1 pieces, 30000000 us') (Last-Edit).Value
+    Key 0x24 300; Key 0x27 300; Key 0x4B; Check 'K adds a volume key' ((Read-Log) -match 'track 1: 0\.0 dB, 1 keys')
+    Key 0x27 300; Key 0x4B; Key 0x2E; Check 'Delete removes the key, not the piece' (((Read-Log) -split "`n" | Select-String 'editor: track 1').Line[-1] -match '1 keys' -and (Last-Edit).Value -match 'undo: 1 pieces')
+    Key 0x45 0 -Ctrl
+    Check 'volume only: the video is copied' (Wait-Log 'export: copy done' 20) ([regex]::Match((Read-Log), 'export: copy done.*').Value)
+    Check 'the second file gets a number' (Test-Path "$work\${name}_cut 2.mp4")
     Key 0x1B 500
     [void]$p.CloseMainWindow(); Check 'clean exit' ($p.WaitForExit(6000) -and $p.ExitCode -eq 0)
     $e = (Read-Log) -split "`n" | Select-String '^\s*[\d.]+ (error|warn) '; "log warnings and errors: $($e.Count)"; $e

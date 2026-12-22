@@ -296,10 +296,7 @@ std::vector<AudioTrackInfo> Viewer::read_audio_tracks() {
             std::string name = text(t, "title");
             if (name.empty())
                 if (const mpv_node* meta = find(t, "metadata")) name = text(*meta, "handler_name");
-            // Default names written by muxers say nothing to the user.
-            if (name == "SoundHandler" || name == "Core Media Audio") name.clear();
-            const std::string number = std::format("Дорожка {}", out.size() + 1);
-            out.push_back({id->u.int64, name.empty() ? number : std::format("{}: {}", number, name)});
+            out.push_back({id->u.int64, track_label(out.size(), name)});
         }
     }
     mpv.free_node_contents(&list);

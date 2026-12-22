@@ -15,6 +15,7 @@ struct MediaInfo {
     bool has_video = false;
     int rotation = 0;                   // degrees clockwise: 0, 90, 180, 270
     std::vector<int> audio_streams;
+    std::vector<std::string> audio_names;  // labels for the user, in the same order
 };
 
 // A frame in ordinary memory (NV12, P010 or planar YUV), shown during [pts, end).

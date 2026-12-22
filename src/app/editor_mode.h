@@ -42,6 +42,7 @@ public:
 
 private:
     void probe_encoders();
+    void apply_track(const EditorActions::TrackEdit& e, bool commit);
     void update_export();
     void log_edit(const char* what);
 

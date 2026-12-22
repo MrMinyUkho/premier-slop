@@ -93,8 +93,8 @@ static void test_random_edits() {
 
 struct FakeReader : AudioReader {
     std::function<float(int, int64_t)> f;
-    void read_add(int track, int64_t pos, int n, float gain, float* out) const override {
-        for (int i = 0; i < n; ++i) { const float v = f(track, pos + i) * gain; out[i * 2] += v; out[i * 2 + 1] += v; }
+    void read_add(int track, int64_t pos, int n, const float* gain, float* out) const override {
+        for (int i = 0; i < n; ++i) { const float v = f(track, pos + i) * gain[i]; out[i * 2] += v; out[i * 2 + 1] += v; }
     }
 };
 static std::vector<float> render(const MixPlan& plan, const AudioReader& r, int64_t from, int n, int block) {
@@ -134,7 +134,7 @@ static void test_mixer() {
     p.tracks[0].mute = true;
     p.tracks[1].gain_db = -6.0206f;
     plan = build_mix_plan(p, {1, 2});
-    CHECK(plan.tracks.size() == 1 && plan.tracks[0].index == 1 && std::abs(plan.tracks[0].gain - 0.5f) < 1e-4f);
+    CHECK(plan.tracks.size() == 1 && plan.tracks[0].index == 1 && std::abs(plan.tracks[0].gain_db + 6.0206f) < 1e-4f);
     p.tracks[0] = {1, false, true, 0.f};
     CHECK(build_mix_plan(p, {1, 2}).tracks.size() == 1 && build_mix_plan(p, {1, 2}).tracks[0].index == 0);
     CHECK(build_mix_plan(p, {7}).tracks.empty());
@@ -177,6 +177,95 @@ static void test_limiter() {
     CHECK(out[20] <= MixStream::kCeiling && out[20] > 0.8f);
 }
 
+static void test_envelope() {
+    GainKeys k;
+    CHECK(envelope_db(k, 5) == 0.f);
+    CHECK(set_key(k, {2'000'000, -20.f, Interp::Linear}) == 0);
+    CHECK(envelope_db(k, 0) == -20.f && envelope_db(k, 9'000'000) == -20.f);
+    CHECK(set_key(k, {1'000'000, 0.f, Interp::Linear}) == 0 && set_key(k, {3'000'000, 6.f, Interp::Hold}) == 2);
+    CHECK(set_key(k, {4'000'000, -60.f, Interp::Hold}) == 3 && k.size() == 4);
+    CHECK(envelope_db(k, 1'000'000) == 0.f && std::abs(envelope_db(k, 1'500'000) + 10.f) < 1e-4f);
+    CHECK(std::abs(envelope_db(k, 2'500'000) + 7.f) < 1e-4f);
+    CHECK(envelope_db(k, 3'999'999) == 6.f && envelope_db(k, 4'000'000) == -60.f && envelope_db(k, 0) == 0.f);
+    CHECK(set_key(k, {2'000'300, 99.f, Interp::Hold}) == 1 && k.size() == 4 && k[1].db == kMaxDb && k[1].t == 2'000'000);
+    move_key(k, 1, 0, -99.f, 10'000'000);
+    CHECK(k[1].t == 1'001'000 && k[1].db == kMinDb);
+    move_key(k, 1, 9'000'000, 1.f, 10'000'000);
+    CHECK(k[1].t == 2'999'000);
+    move_key(k, 3, 99'000'000, 1.f, 10'000'000);
+    move_key(k, 0, -5, 1.f, 10'000'000);
+    CHECK(k[3].t == 10'000'000 && k[0].t == 0);
+}
+
+static void test_gain_in_mix() {
+    FakeReader r;
+    r.f = [](int, int64_t) { return 0.01f; };
+    Project p = make();
+    p.tracks = {{1}};
+    p.tracks[0].gain_db = 6.f;
+    p.tracks[0].keys = {{1'000'000, 0.f, Interp::Linear}, {2'000'000, -40.f, Interp::Linear}, {3'000'000, -10.f, Interp::Hold},
+                        {4'000'000, -66.f, Interp::Hold}, {5'000'000, 20.f, Interp::Hold}};
+    const MixPlan plan = build_mix_plan(p, {1});
+    std::vector<float> a(size_t(plan.length) * 2);
+    mix_raw(plan, r, 0, int(plan.length), a.data());
+    auto db = [&](double sec) { return 20 * std::log10(a[size_t(sec * 48000) * 2] / 0.01); };
+    CHECK(std::abs(db(0.5) - 6) < 0.01 && std::abs(db(1.25) + 4) < 0.01 && std::abs(db(1.5) + 14) < 0.01);
+    CHECK(std::abs(db(2.5) + 19) < 0.01 && std::abs(db(3.5) + 4) < 0.01);
+    CHECK(a[size_t(4.5 * 48000) * 2] == 0.f);            // -60 dB is silence
+    CHECK(std::abs(db(6) - 20) < 0.01);                  // the sum of both gains is limited to +20 dB
+    // Every sample follows the pure function; steps are smoothed within 5 ms.
+    float jump = 0;
+    int wrong = 0;
+    for (int64_t i = 1; i < plan.length; ++i) {
+        const float d = envelope_db(p.tracks[0].keys, samples_to_us(i)) + 6.f;
+        const float want = d <= -60.f ? 0.f : 0.01f * std::pow(10.f, std::min(d, 20.f) / 20.f);
+        const bool after_step = (i >= 192000 && i < 192240) || (i >= 240000 && i < 240240);
+        wrong += !after_step && std::abs(a[size_t(i) * 2] - want) > want * 0.002f + 1e-7f;
+        jump = std::max(jump, std::abs(a[size_t(i) * 2] - a[size_t(i - 1) * 2]));
+    }
+    CHECK(wrong == 0 && jump < 0.1f / 240 * 1.6f);
+    // Preview and export ask for different block sizes.
+    r.f = [](int, int64_t pos) { return 0.7f * sine(330, pos); };
+    CHECK(render(plan, r, 0, int(plan.length), 480) == render(plan, r, 0, int(plan.length), 1024));
+    // Envelopes belong to the source: a cut does not move them.
+    r.f = [](int, int64_t) { return 0.01f; };
+    cut_range(p, 0, 1'500'000);
+    std::vector<float> b(2);
+    mix_raw(build_mix_plan(p, {1}), r, 48000, 1, b.data());
+    CHECK(b[0] == a[size_t(2.5 * 48000) * 2]);
+}
+
+static void test_live_volume_change() {
+    // Moving a slider during playback replaces the plan between two blocks.
+    FakeReader r;
+    r.f = [](int, int64_t pos) { return 0.3f * sine(220, pos); };
+    Project p = make();
+    p.tracks = {{1}};
+    const MixPlan loud = build_mix_plan(p, {1});
+    p.tracks[0].mute = true;
+    const MixPlan quiet = build_mix_plan(p, {1});
+    MixStream s;
+    std::vector<float> out(48000 * 2);
+    for (int i = 0; i < 48000; i += 480) s.render(i / 4800 % 2 ? quiet : loud, r, out.data() + i * 2, 480);
+    float jump = 0, top = 0;
+    for (size_t i = 2; i < out.size(); ++i) { jump = std::max(jump, std::abs(out[i] - out[i - 2])); top = std::max(top, out[i]); }
+    CHECK(jump < 0.3f * 2 * 3.1416f * 220 / kAudioRate * 1.5f && top > 0.29f);
+    CHECK(out[2 * 7000] == 0.f);
+}
+
+static void test_keeps_video() {
+    Project p = make();
+    CHECK(keeps_whole_video(p));
+    split_at(p, 3'000'000);
+    p.tracks[0].gain_db = 3;
+    CHECK(keeps_whole_video(p) && is_edited(p));
+    Project q = p;
+    move_edge(q, 0, Edge::Out, 2'000'000);
+    CHECK(!keeps_whole_video(q));
+    remove_segment(p, 1);
+    CHECK(!keeps_whole_video(p));
+}
+
 static void test_pacing() {
     // Playback with a jittering clock: every frame once, or in the regular pattern of the two rates.
     std::mt19937 rng(3);
@@ -209,5 +298,9 @@ int main() {
     test_no_clicks();
     test_limiter();
     test_pacing();
+    test_envelope();
+    test_gain_in_mix();
+    test_live_volume_change();
+    test_keeps_video();
     return finish("project_tests");
 }

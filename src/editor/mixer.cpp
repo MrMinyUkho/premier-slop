@@ -20,10 +20,48 @@ MixPlan build_mix_plan(const Project& p, const std::vector<int>& streams) {
     const bool any_solo = std::any_of(p.tracks.begin(), p.tracks.end(), [](const AudioTrack& t) { return t.solo; });
     for (const AudioTrack& t : p.tracks) {
         const auto it = std::find(streams.begin(), streams.end(), t.stream_index);
-        if (it == streams.end() || t.mute || (any_solo && !t.solo) || t.gain_db <= -60.f) continue;
-        plan.tracks.push_back({int(it - streams.begin()), std::pow(10.f, std::min(t.gain_db, 20.f) / 20.f)});
+        if (it == streams.end() || t.mute || (any_solo && !t.solo) || t.gain_db <= kMinDb) continue;
+        GainKeys keys = t.keys;
+        for (GainKey& k : keys) k.t = us_to_samples(k.t);
+        plan.tracks.push_back({int(it - streams.begin()), t.gain_db, std::move(keys)});
     }
     return plan;
+}
+
+namespace {
+float amplitude(float db) { return db <= kMinDb ? 0.f : std::exp(std::min(db, kMaxDb) * 0.115129255f); }  // ln(10) / 20
+float smooth(float x) { return x * x * (3 - 2 * x); }
+}
+
+bool track_gain(const MixPlan::Track& t, int64_t pos, int n, float* g) {
+    const GainKeys& keys = t.keys;
+    size_t next = size_t(std::upper_bound(keys.begin(), keys.end(), pos, [](int64_t v, const GainKey& k) { return v < k.t; }) - keys.begin());
+    bool audible = false;
+    for (int i = 0; i < n;) {
+        // Everything up to the next key follows one formula.
+        const int64_t p = pos + i;
+        const int64_t until = next < keys.size() ? keys[next].t : INT64_MAX;
+        const int end = int(std::min<int64_t>(n, until - pos));
+        const float db = keys.empty() ? 0.f : keys[next ? next - 1 : 0].db;
+        if (next == 0 || next == keys.size() || keys[next - 1].interp == Interp::Hold || keys[next].db == db) {
+            const float a = amplitude(t.gain_db + db);
+            std::fill(g + i, g + end, a);
+        } else {
+            const GainKey &a = keys[next - 1], &b = keys[next];
+            const double slope = double(b.db - a.db) / double(b.t - a.t);
+            for (int k = i; k < end; ++k) g[k] = amplitude(t.gain_db + float(a.db + slope * double(pos + k - a.t)));
+        }
+        if (next >= 2 && keys[next - 2].interp == Interp::Hold) {
+            const float old = amplitude(t.gain_db + keys[next - 2].db);
+            const int64_t start = keys[next - 1].t, ramp = std::min<int64_t>(kSeamFade, until - start);
+            for (int k = i; k < end && pos + k < start + ramp; ++k)
+                g[k] = old + (g[k] - old) * smooth(float(pos + k - start) / float(ramp));
+        }
+        for (int k = i; k < end && !audible; ++k) audible = g[k] > 0;
+        i = end;
+        if (p < until) ++next;
+    }
+    return audible;
 }
 
 void mix_raw(const MixPlan& plan, const AudioReader& reader, int64_t pos, int n, float* out) {
@@ -36,7 +74,13 @@ void mix_raw(const MixPlan& plan, const AudioReader& reader, int64_t pos, int n,
         float* dst = out + (from - pos) * 2;
         const int count = int(to - from);
         const int64_t at = from - seg->start;  // inside the segment
-        for (const auto& t : plan.tracks) reader.read_add(t.index, seg->src + at, count, t.gain, dst);
+        constexpr int kChunk = 256;
+        float gain[kChunk];
+        for (const auto& t : plan.tracks)
+            for (int i = 0; i < count; i += kChunk) {
+                const int m = std::min(kChunk, count - i);
+                if (track_gain(t, seg->src + at + i, m, gain)) reader.read_add(t.index, seg->src + at + i, m, gain, dst + i * 2);
+            }
         const int64_t fade = std::min<int64_t>(kSeamFade, seg->len / 2);
         if (fade <= 0) continue;
         for (int i = 0; i < count; ++i) {
@@ -45,7 +89,7 @@ void mix_raw(const MixPlan& plan, const AudioReader& reader, int64_t pos, int n,
             if (seg->fade_in && a < fade) g = (float(a) + 0.5f) / float(fade);
             if (seg->fade_out && left < fade) g *= (float(left) + 0.5f) / float(fade);
             if (g < 1.f) {
-                g = g * g * (3 - 2 * g);
+                g = smooth(g);
                 dst[i * 2] *= g;
                 dst[i * 2 + 1] *= g;
             }
@@ -56,6 +100,13 @@ void mix_raw(const MixPlan& plan, const AudioReader& reader, int64_t pos, int n,
 void MixStream::fetch(const MixPlan& plan, const AudioReader& reader, int offset, int n) {
     float* m = mix_.data() + offset * 2;
     mix_raw(plan, reader, pos_ + offset, n, m);
+    if (last_ && last_ != &plan) {
+        float old[kBlock * 2];
+        const int ramp = std::min(n, kSeamFade);
+        mix_raw(*last_, reader, pos_ + offset, ramp, old);
+        for (int i = 0; i < ramp * 2; ++i) m[i] = old[i] + (m[i] - old[i]) * smooth((float(i / 2) + 0.5f) / float(ramp));
+    }
+    last_ = &plan;
     for (int i = 0; i < n; ++i) {
         const float peak = std::max(std::abs(m[i * 2]), std::abs(m[i * 2 + 1]));
         need_[size_t(offset + i)] = peak > kCeiling ? kCeiling / peak : 1.f;

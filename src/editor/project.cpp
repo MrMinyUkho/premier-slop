@@ -106,6 +106,48 @@ bool is_edited(const Project& p) {
     return p.segments.size() != 1 || p.segments[0] != Segment{0, p.duration};
 }
 
+bool keeps_whole_video(const Project& p) {
+    int64_t t = 0;
+    for (const Segment& s : p.segments) {
+        if (s.src_in != t) return false;
+        t = s.src_out;
+    }
+    return t == p.duration;
+}
+
+// ---------------------------------------------------------------- volume
+
+float envelope_db(const GainKeys& keys, int64_t t) {
+    if (keys.empty()) return 0.f;
+    const auto next = std::upper_bound(keys.begin(), keys.end(), t, [](int64_t v, const GainKey& k) { return v < k.t; });
+    if (next == keys.begin()) return next->db;
+    const GainKey& k = *std::prev(next);
+    if (next == keys.end() || k.interp == Interp::Hold) return k.db;
+    return k.db + (next->db - k.db) * float(double(t - k.t) / double(next->t - k.t));
+}
+
+namespace { constexpr int64_t kKeyGap = 1000; }
+
+size_t set_key(GainKeys& keys, const GainKey& key) {
+    auto it = std::lower_bound(keys.begin(), keys.end(), key.t - kKeyGap + 1, [](const GainKey& k, int64_t v) { return k.t < v; });
+    if (it != keys.end() && it->t < key.t + kKeyGap) {
+        it->db = key.db;
+        it->interp = key.interp;
+    } else {
+        it = keys.insert(it, key);
+    }
+    it->db = std::clamp(it->db, kMinDb, kMaxDb);
+    return size_t(it - keys.begin());
+}
+
+void move_key(GainKeys& keys, size_t i, int64_t t, float db, int64_t duration) {
+    if (i >= keys.size()) return;
+    const int64_t lo = i ? keys[i - 1].t + kKeyGap : 0;
+    const int64_t hi = i + 1 < keys.size() ? keys[i + 1].t - kKeyGap : duration;
+    keys[i].t = std::clamp(t, lo, std::max(lo, hi));
+    keys[i].db = std::clamp(db, kMinDb, kMaxDb);
+}
+
 void History::push(const Project& p) {
     if (!states_.empty() && states_[at_] == p) return;
     states_.resize(std::min(states_.size(), at_ + 1));

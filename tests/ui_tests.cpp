@@ -262,6 +262,142 @@ static void test_editor_buttons() {
     }
 }
 
+// ---------------------------------------------------------------- audio lanes
+
+struct LaneHarness : EditorHarness {
+    int commits = 0;
+    LaneHarness() {
+        p.segments = {{0, 100'000'000}};
+        p.tracks = {{1}, {2}, {3}};
+    }
+    static constexpr float kHeader = 210, kLane = 46;
+    float lane_top(int i) const { return 720 - ui.height(3, 720) + 8 + 80 + ImGui::GetStyle().ItemSpacing.y + kLane * float(i); }
+    float lx(double seconds) const { return kLeft + kHeader + float(seconds / 100 * (kWidth - kHeader)); }
+    float ly(int i, float db) const { return lane_top(i) + kLane - 2 - 4 - level_to_height(db) * (kLane - 3 - 8); }
+    // Applies the result like the program does.
+    EditorActions take(const EditorActions& a) {
+        if (a.track) p.tracks[a.track->index] = a.track->track;
+        commits += a.commit_track;
+        return a;
+    }
+    EditorActions go(float px, float py) { return take(move(px, py)); }
+    EditorActions press(bool down, int button = 0) { ImGui::GetIO().AddMouseButtonEvent(button, down); return take(frame()); }
+    void click(float px, float py) { go(px, py); take(frame()); press(true); press(false); }
+    void pause() { for (int i = 0; i < 40; ++i) take(frame()); }  // so that clicks do not become double clicks
+};
+
+static void test_levels() {
+    CHECK(level_to_height(-60) == 0 && std::abs(level_to_height(20) - 1) < 1e-5f);
+    for (float db : {-50.f, -20.f, -6.f, 0.f, 6.f, 20.f}) CHECK(std::abs(height_to_level(level_to_height(db)) - db) < 0.01f);
+    CHECK(height_to_level(0) == -60 && height_to_level(-5) == -60 && height_to_level(7) == 20);
+}
+
+static void test_lane_keys() {
+    LaneHarness h;
+    h.click(h.lx(30), h.ly(1, 10));
+    CHECK(h.p.tracks[1].keys.empty() && h.commits == 0);  // one click only moves the cursor
+    h.press(true);                                        // the second one adds a key
+    CHECK(h.p.tracks[1].keys.size() == 1 && h.commits == 0);
+    h.press(false);
+    CHECK(h.commits == 1 && close(h.p.tracks[1].keys[0].t, 30) && std::abs(h.p.tracks[1].keys[0].db - 10) < 1.5f);
+    h.pause();
+
+    // Close to the line the level is taken from the line.
+    h.click(h.lx(60), h.ly(1, h.p.tracks[1].keys[0].db) + 4);
+    h.press(true);
+    h.press(false);
+    CHECK(h.p.tracks[1].keys.size() == 2 && h.p.tracks[1].keys[1].db == h.p.tracks[1].keys[0].db);
+    h.pause();
+
+    // Dragging: any number of updates, one undo step. The level sticks to 0 dB.
+    h.commits = 0;
+    h.go(h.lx(60), h.ly(1, h.p.tracks[1].keys[1].db));
+    h.take(h.frame());
+    CHECK(!h.press(true).seek);
+    h.go(h.lx(65), h.ly(1, -10));
+    h.go(h.lx(70), h.ly(1, 0) + 2);
+    CHECK(h.commits == 0);
+    h.press(false);
+    CHECK(h.commits == 1 && close(h.p.tracks[1].keys[1].t, 70) && h.p.tracks[1].keys[1].db == 0);
+    h.go(h.lx(70), h.ly(1, 0));
+    h.take(h.frame());
+    h.press(true);
+    h.go(h.lx(5), h.ly(1, 0));                            // cannot pass the neighbour
+    h.press(false);
+    CHECK(h.p.tracks[1].keys.size() == 2 && h.p.tracks[1].keys[1].t == h.p.tracks[1].keys[0].t + 1000);
+    CHECK(h.p.tracks[0].keys.empty() && h.p.tracks[2].keys.empty());
+
+    // Keyboard: the selected key is deleted, K adds one on the active track without changing the sound.
+    auto e = h.ui.delete_key(h.p);
+    CHECK(e && e->index == 1 && e->track.keys.size() == 1);
+    h.p.tracks[1] = e->track;
+    CHECK(!h.ui.delete_key(h.p));
+    e = h.ui.add_key(h.p, 80'000'000);
+    CHECK(e && e->index == 1 && e->track.keys.size() == 2 && e->track.keys[1].db == h.p.tracks[1].keys[0].db);
+}
+
+static void test_lane_menu() {
+    LaneHarness h;
+    h.p.tracks[0].keys = {{20'000'000, 0, Interp::Linear}, {50'000'000, -12, Interp::Linear}};
+    int hold = 0, removed = 0, zero = 0;
+    for (float dy = -140; dy < 140; dy += 8) {  // the menu may open above or below the mouse
+        h.p.tracks[0].keys = {{20'000'000, 0, Interp::Linear}, {50'000'000, -12, Interp::Linear}};
+        h.go(h.lx(50), h.ly(0, -12));
+        h.take(h.frame());
+        h.press(true, 1);
+        h.press(false, 1);
+        h.take(h.frame());
+        h.go(h.lx(50) + 40, h.ly(0, -12) + dy);
+        h.take(h.frame());
+        h.press(true);
+        h.press(false);
+        const auto& k = h.p.tracks[0].keys;
+        hold += k.size() == 2 && k[1].interp == Interp::Hold;
+        removed += k.size() == 1;
+        zero += k.size() == 2 && k[1].db == 0;
+        ImGui::ClosePopupsOverWindow(nullptr, false);
+        h.pause();
+    }
+    CHECK(hold && removed && zero);
+}
+
+static void test_track_header() {
+    LaneHarness h;
+    const float right = LaneHarness::kLeft + LaneHarness::kHeader - 10;
+    h.click(right - 36, h.lane_top(2) + 10);
+    CHECK(h.p.tracks[2].mute && !h.p.tracks[2].solo && h.commits == 1);
+    h.click(right - 10, h.lane_top(0) + 10);
+    CHECK(h.p.tracks[0].solo && !h.p.tracks[0].mute && h.commits == 2);
+    h.pause();
+    h.commits = 0;
+    h.go(100, h.lane_top(1) + 33);
+    h.take(h.frame());
+    h.press(true);
+    h.go(60, h.lane_top(1) + 33);
+    h.go(40, h.lane_top(1) + 33);
+    CHECK(h.commits == 0 && h.p.tracks[1].gain_db < -30);
+    h.press(false);
+    CHECK(h.commits == 1);
+    h.pause();
+    h.click(100, h.lane_top(1) + 33);
+    CHECK(h.p.tracks[1].gain_db != 0);
+    h.press(true);
+    h.press(false);
+    CHECK(h.p.tracks[1].gain_db == 0);                    // double click
+    // Scrubbing in a lane works like on the timeline.
+    h.pause();
+    h.go(h.lx(50), h.ly(2, -30));
+    h.take(h.frame());
+    EditorActions a = h.press(true);
+    CHECK(a.seek && close(*a.seek, 50) && !a.track);
+    a = h.go(h.lx(40), h.ly(2, -30));
+    CHECK(a.seek && close(*a.seek, 40));
+    h.press(false);
+    h.p.tracks.assign(12, AudioTrack{1});                 // many tracks leave room for the picture
+    CHECK(h.ui.height(12, 720) < 720 * 0.7f);
+    h.take(h.frame());
+}
+
 static void test_time_format() {
     CHECK(format_time_ms(0) == "0:00.000" && format_time_ms(62'345'400) == "1:02.345" && format_time_ms(3'600'000'000) == "1:00:00.000");
 }
@@ -271,6 +407,10 @@ int main() {
     test_timeline_zoom();
     test_editor_buttons();
     test_time_format();
+    test_levels();
+    test_lane_keys();
+    test_lane_menu();
+    test_track_header();
     test_drag();
     test_buttons();
     test_track_menu();
