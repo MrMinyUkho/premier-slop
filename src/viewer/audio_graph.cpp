@@ -1,0 +1,14 @@
+#include "viewer/audio_graph.h"
+
+#include <format>
+
+namespace ps {
+std::string build_mix_graph(const std::vector<int64_t>& ids) {
+    if (ids.size() < 2) return {};
+    std::string g;
+    for (int64_t id : ids) g += std::format("[aid{}]", id);
+    // Tracks are summed at their original level, so the sum can exceed full scale: limit it to -1 dBFS.
+    g += std::format("amix=inputs={}:normalize=0,alimiter=limit=0.891:level=0:latency=1[ao]", ids.size());
+    return g;
+}
+}  // namespace ps
