@@ -61,6 +61,7 @@ public:
     // Replaces the settings of one track. Any number of calls without `commit`, then one with it,
     // make one undo step.
     void set_track(size_t index, const AudioTrack& track, bool commit);
+    void set_masks(std::vector<Mask> masks, bool commit);   // the same rule
     float peak(size_t track, int64_t from, int64_t to) const;   // source time, for the waveform
     // Dragging an edge: drag_edge() any number of times, then drop_edge() makes one undo step.
     void drag_edge(size_t index, Edge edge, int64_t source_t);

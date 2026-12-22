@@ -77,6 +77,10 @@ try {
     Check 'all cuts are undone' ((Last-Edit).Value -match 'undo: 1 pieces, 30000000 us') (Last-Edit).Value
     Key 0x24 300; Key 0x27 300; Key 0x4B; Check 'K adds a volume key' ((Read-Log) -match 'track 1: 0\.0 dB, 1 keys')
     Key 0x27 300; Key 0x4B; Key 0x2E; Check 'Delete removes the key, not the piece' (((Read-Log) -split "`n" | Select-String 'editor: track 1').Line[-1] -match '1 keys' -and (Last-Edit).Value -match 'undo: 1 pieces')
+    # M starts drawing a hidden area, Esc then cancels only that and leaves the editor open.
+    $edits = ([regex]::Matches((Read-Log), 'editor: undo')).Count
+    Key 0x4D; Key 0x1B 300; Key 0x5A 200 -Ctrl; Key 0x59 200 -Ctrl
+    Check 'Esc cancels drawing, the editor stays' (([regex]::Matches((Read-Log), 'editor: undo')).Count -eq $edits + 1)
     Key 0x45 0 -Ctrl
     Check 'volume only: the video is copied' (Wait-Log 'export: copy done' 20) ([regex]::Match((Read-Log), 'export: copy done.*').Value)
     Check 'the second file gets a number' (Test-Path "$work\${name}_cut 2.mp4")

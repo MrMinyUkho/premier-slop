@@ -39,9 +39,11 @@ public:
     Message take_message() { return std::exchange(message_, {}); }  // for the user, may be empty
     bool settled() const { return editor_ && editor_->ready() && editor_->frame_is_exact(); }
     void start_export();
+    void shutdown();                      // before OpenGL goes away: cancels an export
 
 private:
     void probe_encoders();
+    void apply_masks(std::vector<Mask> masks, bool commit);
     void apply_track(const EditorActions::TrackEdit& e, bool commit);
     void update_export();
     void log_edit(const char* what);

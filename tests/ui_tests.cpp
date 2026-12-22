@@ -131,7 +131,8 @@ struct EditorHarness {
     std::vector<EncoderChoice> encoders = {{"h264_qsv", "Intel"}, {"libx264", "Процессор"}};
     ExportView exporting;
     std::optional<size_t> selected;
-    int64_t cursor = 0;
+    int64_t cursor = 0, frame_pts = 0;
+    EditorView::Picture picture;
     static constexpr float kLeft = 14, kWidth = 1280 - 28, kBar = 720 - 138 + 8 + 20 + 30;
 
     EditorHarness() {
@@ -142,7 +143,7 @@ struct EditorHarness {
     EditorActions frame() {
         ImGui::GetIO().DeltaTime = 1.f / 60;
         ImGui::NewFrame();
-        const EditorActions a = ui.draw({p, true, cursor, false, true, false, selected, encoders, "auto", 0, exporting});
+        const EditorActions a = ui.draw({p, true, cursor, false, true, false, selected, encoders, "auto", 0, exporting, {}, {}, picture, frame_pts, frame_pts + 16'667});
         ImGui::Render();
         for (ImTextureData* t : ImGui::GetPlatformIO().Textures) {
             if (t->Status == ImTextureStatus_WantDestroy) t->SetStatus(ImTextureStatus_Destroyed);
@@ -398,6 +399,169 @@ static void test_track_header() {
     h.take(h.frame());
 }
 
+// ---------------------------------------------------------------- hidden areas
+
+struct MaskHarness : EditorHarness {
+    int commits = 0;
+    MaskHarness() {
+        p.segments = {{0, 100'000'000}};
+        picture = {100, 50, 800, 400};
+    }
+    static constexpr float kHeader = 210, kRow = 26;
+    float vx(float v) const { return picture.x + v * picture.w; }
+    float vy(float v) const { return picture.y + v * picture.h; }
+    float rx(double seconds) const { return kLeft + kHeader + float(seconds / 100 * (kWidth - kHeader)); }
+    float row(size_t i) const { return 720 - ui.height(p, 720) + 8 + 80 + ImGui::GetStyle().ItemSpacing.y + kRow * (float(i) + 0.5f); }
+    EditorActions take(const EditorActions& a) {
+        if (a.masks) p.masks = *a.masks;
+        if (a.seek) cursor = frame_pts = *a.seek;
+        commits += a.commit_masks;
+        return a;
+    }
+    EditorActions go(float px, float py) { return take(move(px, py)); }
+    EditorActions press(bool down, int button = 0) { ImGui::GetIO().AddMouseButtonEvent(button, down); return take(frame()); }
+    EditorActions drag(float ax, float ay, float bx, float by) {
+        go(ax, ay);
+        take(frame());
+        const EditorActions first = press(true);
+        go((ax + bx) / 2, (ay + by) / 2);
+        go(bx, by);
+        press(false);
+        for (int i = 0; i < 30; ++i) take(frame());
+        return first;
+    }
+    RectKey rect(size_t i) const { return mask_rect(p.masks[i], frame_pts); }
+};
+static bool same(const RectKey& r, float x, float y, float w, float h) {
+    return std::abs(r.x - x) < 0.006f && std::abs(r.y - y) < 0.006f && std::abs(r.w - w) < 0.006f && std::abs(r.h - h) < 0.006f;
+}
+
+static void test_mask_drawing() {
+    MaskHarness h;
+    h.drag(h.vx(0.2f), h.vy(0.2f), h.vx(0.5f), h.vy(0.6f));
+    CHECK(h.p.masks.empty() && h.commits == 0);           // only after the button or M
+    h.ui.set_drawing(true);
+    h.drag(h.vx(0.2f), h.vy(0.2f), h.vx(0.2f) + 2, h.vy(0.2f));
+    CHECK(h.p.masks.empty() && h.ui.drawing());           // a click is not an area
+    const EditorActions a = h.drag(h.vx(0.5f), h.vy(0.6f), h.vx(0.2f), h.vy(0.2f));  // in any direction
+    CHECK(a.pause && h.p.masks.size() == 1 && h.commits == 1 && !h.ui.drawing());
+    if (h.p.masks.empty()) return;
+    CHECK(h.p.masks[0].type == MaskType::Fill && h.p.masks[0].t_in == 0 && h.p.masks[0].t_out == h.p.duration);
+    CHECK(same(h.rect(0), 0.2f, 0.2f, 0.3f, 0.4f));
+
+    // Inside: moves and stops at the border of the picture. A corner: changes the size.
+    h.drag(h.vx(0.3f), h.vy(0.4f), h.vx(0.4f), h.vy(0.3f));
+    CHECK(same(h.rect(0), 0.3f, 0.1f, 0.3f, 0.4f) && h.commits == 2);
+    h.drag(h.vx(0.4f), h.vy(0.3f), h.vx(2.f), h.vy(-1.f));
+    CHECK(same(h.rect(0), 0.7f, 0.f, 0.3f, 0.4f) && h.commits == 3);
+    h.drag(h.vx(0.7f), h.vy(0.4f), h.vx(0.5f), h.vy(0.5f));
+    CHECK(same(h.rect(0), 0.5f, 0.f, 0.5f, 0.5f));
+    h.drag(h.vx(0.5f), h.vy(0.25f), h.vx(1.5f), h.vy(0.25f));  // never inside out
+    CHECK(h.rect(0).w > 0 && h.rect(0).w < 0.02f && h.p.masks[0].keys.size() == 1);
+    h.commits = 0;
+    h.go(h.vx(0.995f), h.vy(0.25f));                      // a click without movement changes nothing
+    h.press(true);
+    h.press(false);
+    CHECK(h.commits == 0);
+    // Outside of the frame: from the black border, the area ends at the picture.
+    h.ui.set_drawing(true);
+    h.drag(20, 20, h.vx(0.1f), h.vy(0.1f));
+    CHECK(h.p.masks.size() == 2 && same(h.rect(1), 0, 0, 0.1f, 0.1f));
+}
+
+static void test_mask_movement() {
+    MaskHarness h;
+    h.ui.set_drawing(true);
+    h.drag(h.vx(0.1f), h.vy(0.1f), h.vx(0.3f), h.vy(0.3f));
+    // K at another moment, then a drag there: the area moves from one place to the other.
+    h.frame_pts = h.cursor = 40'000'000;
+    auto m = h.ui.add_mask_key(h.p, h.frame_pts, h.frame_pts + 16'667);
+    CHECK(m && (*m)[0].keys.size() == 2);
+    if (!m) return;
+    h.p.masks = *m;
+    h.drag(h.vx(0.2f), h.vy(0.2f), h.vx(0.6f), h.vy(0.6f));
+    CHECK(h.p.masks[0].keys.size() == 2 && same(h.rect(0), 0.5f, 0.5f, 0.2f, 0.2f));
+    h.frame_pts = 20'000'000;
+    CHECK(same(h.rect(0), 0.3f, 0.3f, 0.2f, 0.2f));
+    h.drag(h.vx(0.4f), h.vy(0.4f), h.vx(0.5f), h.vy(0.4f));  // now every change is a key
+    CHECK(h.p.masks[0].keys.size() == 3 && same(h.rect(0), 0.4f, 0.3f, 0.2f, 0.2f));
+
+    // The key in the row: a click goes to it, a drag moves it, Delete removes it, then the whole area.
+    h.frame_pts = h.cursor = 0;
+    h.drag(h.rx(20), h.row(0), h.rx(30), h.row(0));
+    CHECK(close(h.p.masks[0].keys[1].t, 30) && close(h.cursor, 30));
+    m = h.ui.delete_mask(h.p);
+    CHECK(m && m->size() == 1 && (*m)[0].keys.size() == 2);
+    if (!m) return;
+    h.p.masks = *m;
+    m = h.ui.delete_mask(h.p);
+    CHECK(m && m->empty() && !h.ui.mask_selected(h.p));
+    CHECK(!h.ui.delete_mask(h.p));
+}
+
+static void test_mask_rows() {
+    MaskHarness h;
+    for (float x : {0.1f, 0.5f}) {
+        h.ui.set_drawing(true);
+        h.drag(h.vx(x), h.vy(0.1f), h.vx(x + 0.2f), h.vy(0.3f));
+    }
+    h.commits = 0;
+    // Edges: the video goes to the first and to the last covered moment.
+    h.drag(h.rx(0) + 2, h.row(0), h.rx(20) + 2, h.row(0));
+    CHECK(close(h.p.masks[0].t_in, 20) && h.cursor == h.p.masks[0].t_in && h.commits == 1);
+    h.drag(h.rx(100) - 2, h.row(1), h.rx(70) - 2, h.row(1));
+    CHECK(close(h.p.masks[1].t_out, 70) && h.cursor == h.p.masks[1].t_out - 1 && h.commits == 2);
+    h.drag(h.rx(20), h.row(0), h.rx(150), h.row(0));      // the beginning never passes the end
+    CHECK(h.p.masks[0].t_in == h.p.masks[0].t_out - 10'000);
+
+    // The timeline click keeps the area selected, but Delete belongs to the piece of video again.
+    h.go(h.rx(50), h.kBar - 26 * 2);
+    h.take(h.frame());
+    h.press(true);
+    h.press(false);
+    CHECK(h.ui.mask_selected(h.p) && !h.ui.delete_mask(h.p));
+    // An area that is not on this frame cannot be grabbed and gets no keys.
+    h.frame_pts = 80'000'000;
+    CHECK(!h.ui.add_mask_key(h.p, 10'000'000, 10'016'667));
+    const auto before = h.p.masks;
+    h.drag(h.vx(0.6f), h.vy(0.2f), h.vx(0.7f), h.vy(0.4f));
+    CHECK(h.p.masks == before);
+    // The button at the end of the header deletes it.
+    h.go(MaskHarness::kLeft + MaskHarness::kHeader - 21, h.row(1));
+    h.take(h.frame());
+    h.press(true);
+    h.press(false);
+    CHECK(h.p.masks.size() == 1);
+}
+
+static void test_mask_menu() {
+    int blur = 0, pixels = 0, begin = 0, finish = 0, key = 0, removed = 0;
+    for (float dy = -230; dy < 230; dy += 9) {
+        MaskHarness h;
+        h.ui.set_drawing(true);
+        h.drag(h.vx(0.1f), h.vy(0.1f), h.vx(0.3f), h.vy(0.3f));
+        h.frame_pts = 30'000'000;
+        h.go(h.rx(50), h.row(0));
+        h.take(h.frame());
+        h.press(true, 1);
+        h.press(false, 1);
+        h.take(h.frame());
+        h.go(h.rx(50) + 40, h.row(0) + dy);
+        h.take(h.frame());
+        const Mask old = h.p.masks[0];
+        h.press(true);
+        h.press(false);
+        if (h.p.masks.empty()) { ++removed; continue; }
+        const Mask& m = h.p.masks[0];
+        blur += m.type == MaskType::Blur;
+        pixels += m.type == MaskType::Pixelate;
+        begin += m.t_in == 30'000'000;
+        finish += m.t_out == 30'016'667;
+        key += m.keys.size() == 2;
+    }
+    CHECK(blur && pixels && begin && finish && key && removed);
+}
+
 static void test_time_format() {
     CHECK(format_time_ms(0) == "0:00.000" && format_time_ms(62'345'400) == "1:02.345" && format_time_ms(3'600'000'000) == "1:00:00.000");
 }
@@ -411,6 +575,10 @@ int main() {
     test_lane_keys();
     test_lane_menu();
     test_track_header();
+    test_mask_drawing();
+    test_mask_movement();
+    test_mask_rows();
+    test_mask_menu();
     test_drag();
     test_buttons();
     test_track_menu();

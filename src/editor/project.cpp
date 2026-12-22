@@ -1,6 +1,7 @@
 #include "editor/project.h"
 
 #include <algorithm>
+#include <cmath>
 
 namespace ps {
 
@@ -103,10 +104,11 @@ bool move_edge(Project& p, size_t i, Edge edge, int64_t t) {
 }
 
 bool is_edited(const Project& p) {
-    return p.segments.size() != 1 || p.segments[0] != Segment{0, p.duration};
+    return !p.masks.empty() || p.segments.size() != 1 || p.segments[0] != Segment{0, p.duration};
 }
 
 bool keeps_whole_video(const Project& p) {
+    if (!p.masks.empty()) return false;
     int64_t t = 0;
     for (const Segment& s : p.segments) {
         if (s.src_in != t) return false;
@@ -146,6 +148,81 @@ void move_key(GainKeys& keys, size_t i, int64_t t, float db, int64_t duration) {
     const int64_t hi = i + 1 < keys.size() ? keys[i + 1].t - kKeyGap : duration;
     keys[i].t = std::clamp(t, lo, std::max(lo, hi));
     keys[i].db = std::clamp(db, kMinDb, kMaxDb);
+}
+
+// ---------------------------------------------------------------- masks
+
+RectKey mask_rect(const Mask& m, int64_t t) {
+    RectKey r;
+    if (!m.keys.empty()) {
+        const auto next = std::upper_bound(m.keys.begin(), m.keys.end(), t, [](int64_t v, const RectKey& k) { return v < k.t; });
+        r = next == m.keys.begin() ? *next : *std::prev(next);
+        if (next != m.keys.begin() && next != m.keys.end() && r.interp == Interp::Linear) {
+            const float k = float(double(t - r.t) / double(next->t - r.t));
+            r.x += (next->x - r.x) * k;
+            r.y += (next->y - r.y) * k;
+            r.w += (next->w - r.w) * k;
+            r.h += (next->h - r.h) * k;
+        }
+    }
+    r.t = t;
+    return r;
+}
+
+size_t set_rect_key(Mask& m, const RectKey& key) {
+    auto it = std::lower_bound(m.keys.begin(), m.keys.end(), key.t - kKeyGap + 1, [](const RectKey& k, int64_t v) { return k.t < v; });
+    if (it != m.keys.end() && it->t < key.t + kKeyGap) {
+        const RectKey old = *it;
+        *it = key;
+        it->t = old.t;
+        it->interp = old.interp;
+    } else {
+        const Interp interp = it == m.keys.begin() ? Interp::Linear : std::prev(it)->interp;
+        it = m.keys.insert(it, key);
+        it->interp = interp;
+    }
+    return size_t(it - m.keys.begin());
+}
+
+void move_rect_key(Mask& m, size_t i, int64_t t, int64_t duration) {
+    if (i >= m.keys.size()) return;
+    const int64_t lo = i ? m.keys[i - 1].t + kKeyGap : 0;
+    const int64_t hi = i + 1 < m.keys.size() ? m.keys[i + 1].t - kKeyGap : duration;
+    m.keys[i].t = std::clamp(t, lo, std::max(lo, hi));
+}
+
+void place_mask(Mask& m, const RectKey& rect) {
+    if (m.keys.size() == 1) {
+        const RectKey old = m.keys[0];
+        m.keys[0] = rect;
+        m.keys[0].t = old.t;
+        m.keys[0].interp = old.interp;
+    } else {
+        set_rect_key(m, rect);
+    }
+}
+
+std::vector<MaskShape> active_masks(const std::vector<Mask>& masks, int64_t pts, int64_t end) {
+    std::vector<MaskShape> out;
+    for (const Mask& m : masks) {
+        if (pts >= m.t_out || end <= m.t_in) continue;
+        const RectKey r = mask_rect(m, pts);
+        out.push_back({m.type, m.strength, r.x, r.y, r.w, r.h});
+    }
+    return out;
+}
+
+PixelRect mask_pixels(const MaskShape& m, int width, int height, int rotation) {
+    double x0 = m.x, y0 = m.y, x1 = double(m.x) + m.w, y1 = double(m.y) + m.h;
+    switch (rotation) {
+        case 90: { const double a = 1 - x1, b = 1 - x0; x0 = y0; x1 = y1; y0 = a; y1 = b; break; }
+        case 180: { const double a = 1 - x1, b = 1 - y1; x1 = 1 - x0; y1 = 1 - y0; x0 = a; y0 = b; break; }
+        case 270: { const double a = 1 - y1, b = 1 - y0; y0 = x0; y1 = x1; x0 = a; x1 = b; break; }
+        default: break;
+    }
+    auto low = [](double v, int size) { return std::clamp(int(std::floor(v * size / 2)) * 2, 0, size); };
+    auto high = [](double v, int size) { return std::clamp(int(std::ceil(v * size / 2)) * 2, 0, size); };
+    return {low(x0, width), low(y0, height), high(x1, width), high(y1, height)};
 }
 
 void History::push(const Project& p) {

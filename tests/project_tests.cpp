@@ -266,6 +266,55 @@ static void test_keeps_video() {
     CHECK(!keeps_whole_video(p));
 }
 
+static void test_masks() {
+    Mask m{2'000'000, 5'000'000, MaskType::Fill, 0.5f, {{1'000'000, 0.1f, 0.1f, 0.2f, 0.2f, Interp::Linear}}};
+    // One key: the place is the same at any time, a change moves it everywhere.
+    CHECK(mask_rect(m, 0).x == 0.1f && mask_rect(m, 9'000'000).x == 0.1f);
+    place_mask(m, {4'000'000, 0.3f, 0.1f, 0.2f, 0.2f});
+    CHECK(m.keys.size() == 1 && m.keys[0].t == 1'000'000 && mask_rect(m, 0).x == 0.3f);
+    // Two and more: it moves.
+    CHECK(set_rect_key(m, {3'000'000, 0.5f, 0.3f, 0.4f, 0.2f}) == 1);
+    RectKey r = mask_rect(m, 2'000'000);
+    CHECK(std::abs(r.x - 0.4f) < 1e-6f && std::abs(r.y - 0.2f) < 1e-6f && std::abs(r.w - 0.3f) < 1e-6f && r.h == 0.2f);
+    CHECK(mask_rect(m, 0).x == 0.3f && mask_rect(m, 8'000'000).x == 0.5f);
+    m.keys[0].interp = Interp::Hold;
+    CHECK(mask_rect(m, 2'999'999).x == 0.3f && mask_rect(m, 3'000'000).x == 0.5f);
+    place_mask(m, {2'000'000, 0.0f, 0.f, 0.1f, 0.1f});
+    CHECK(m.keys.size() == 3 && m.keys[1].interp == Interp::Hold && m.keys[1].t == 2'000'000);
+    CHECK(set_rect_key(m, {2'000'400, 0.05f, 0.f, 0.1f, 0.1f}) == 1 && m.keys.size() == 3 && m.keys[1].t == 2'000'000 && m.keys[1].x == 0.05f);
+    move_rect_key(m, 1, 0, 9'000'000);
+    CHECK(m.keys[1].t == 1'001'000);
+    move_rect_key(m, 2, 99'000'000, 9'000'000);
+    CHECK(m.keys[2].t == 9'000'000);
+
+    // Every frame that is on screen for a part of the interval is covered, the others are not.
+    const std::vector<Mask> all{m};
+    CHECK(active_masks(all, 1'983'333, 2'000'000).empty() && active_masks(all, 1'990'000, 2'006'667).size() == 1);
+    CHECK(active_masks(all, 2'000'000, 2'016'667).size() == 1 && active_masks(all, 4'999'999, 5'016'667).size() == 1);
+    CHECK(active_masks(all, 5'000'000, 5'016'667).empty());
+
+    // Pixels: never less than asked for, on even borders.
+    const MaskShape s{MaskType::Fill, 0, 0.1003f, 0.2f, 0.3f, 0.0995f};
+    CHECK((mask_pixels(s, 1920, 1080, 0) == PixelRect{192, 216, 770, 324}));
+    CHECK((mask_pixels({MaskType::Fill, 0, -1, -1, 5, 5}, 1920, 1080, 0) == PixelRect{0, 0, 1920, 1080}));
+    CHECK(mask_pixels({MaskType::Fill, 0, 1, 0, 0, 1}, 1920, 1080, 0).empty());
+    // The top left corner of what the viewer sees, for a picture turned clockwise.
+    const MaskShape c{MaskType::Fill, 0, 0, 0, 0.25f, 0.5f};
+    CHECK((mask_pixels(c, 1920, 1080, 90) == PixelRect{0, 810, 960, 1080}));
+    CHECK((mask_pixels(c, 1920, 1080, 180) == PixelRect{1440, 540, 1920, 1080}));
+    CHECK((mask_pixels(c, 1920, 1080, 270) == PixelRect{960, 0, 1920, 270}));
+
+    // A cut does not move masks, and undo knows about them.
+    Project p = make();
+    History h;
+    h.reset(p);
+    p.masks = all;
+    h.push(p);
+    CHECK(!keeps_whole_video(p) && is_edited(p));
+    cut_range(p, 0, 3'000'000);
+    CHECK(p.masks == all && h.undo(p) && p.masks.empty());
+}
+
 static void test_pacing() {
     // Playback with a jittering clock: every frame once, or in the regular pattern of the two rates.
     std::mt19937 rng(3);
@@ -302,5 +351,6 @@ int main() {
     test_gain_in_mix();
     test_live_volume_change();
     test_keeps_video();
+    test_masks();
     return finish("project_tests");
 }

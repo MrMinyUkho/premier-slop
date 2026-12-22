@@ -6,8 +6,10 @@
 #include <thread>
 #include <vector>
 
+#include "app/util.h"
 #include "editor/project.h"
 #include "export/encoders.h"
+#include "export/frame_effects.h"
 
 namespace ps {
 
@@ -19,6 +21,7 @@ struct ExportJob {
     Quality quality = Quality::High;
     std::vector<std::string> encoders;   // tried in this order
     bool hardware_decoding = true;
+    std::shared_ptr<FrameEffects> effects;  // required if there are masks
 };
 
 // "clip.mkv" -> "clip_cut.mp4" in the same folder.
@@ -43,6 +46,7 @@ public:
 private:
     enum class Result { Ok, Cancelled, EncoderFailed, Failed };
     void run();
+    void finish(Result r, std::string error, const std::string& temp, Clock::time_point t0);
     Result copy_video(const std::string& temp, std::string& error);
     Result attempt(const EncoderSpec& spec, const std::string& temp, std::string& error);
 

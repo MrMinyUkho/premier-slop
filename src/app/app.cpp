@@ -48,6 +48,7 @@ App::App(Options options, Settings settings)
 App::~App() {
     if (window_) SDL_HideWindow(window_);
     viewer_.stop();
+    editor_.shutdown();
     if (imgui_ready_) {
         ImGui_ImplOpenGL3_Shutdown();
         ImGui_ImplSDL3_Shutdown();
@@ -482,6 +483,7 @@ void App::handle_key(const SDL_Event& e) {
 void App::save_shot() {
     ui_.poke();
     redraw_ = 3;
+    if (editor_.active()) editor_.tick();
     if (editor_.active()) renderer_.begin_editor_frame(width_, height_, editor_.video_area(width_, height_), 0);
     else renderer_.begin_frame(width_, height_);
     for (int i = 0; i < 3; ++i) {

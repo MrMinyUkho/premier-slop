@@ -27,6 +27,10 @@ void EditorUi::reset() {
     active_track_ = 0;
     lane_mode_ = Mode::None;
     reset_gain_.reset();
+    drawing_ = false;
+    select_mask({});
+    row_mode_ = RowMode::None;
+    video_mode_ = VideoMode::None;
 }
 
 float EditorUi::lane_height(size_t tracks, float window_height) const {
@@ -42,7 +46,9 @@ int64_t EditorUi::to_t(float x, int64_t duration) const {
 EditorActions EditorUi::draw(const EditorView& in) {
     EditorActions out;
     const ImVec2 display = ImGui::GetIO().DisplaySize;
-    const float full = in.ready ? height(in.project.tracks.size(), display.y) : height(0, display.y);
+    const float full = in.ready ? height(in.project, display.y) : height(0, display.y);
+    if (mask_ && *mask_ >= in.project.masks.size()) select_mask({});
+    if (in.ready) draw_video(in, out);
     ImGui::SetNextWindowPos({0, display.y - full});
     ImGui::SetNextWindowSize({display.x, full});
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.f * scale_, 8.f * scale_));
@@ -53,6 +59,7 @@ EditorActions EditorUi::draw(const EditorView& in) {
     ImGui::PopStyleVar(2);
     if (in.ready) {
         draw_timeline(in, out);
+        draw_mask_rows(in, out);
         draw_lanes(in, out);
         draw_buttons(in, out);
     } else {
@@ -65,7 +72,7 @@ EditorActions EditorUi::draw(const EditorView& in) {
 
 void EditorUi::draw_timeline(const EditorView& in, EditorActions& out) {
     const float room = ImGui::GetContentRegionAvail().x;
-    const float header = in.project.tracks.empty() ? 0.f : std::min(210.f * scale_, room * 0.35f);
+    const float header = in.project.tracks.empty() && in.project.masks.empty() ? 0.f : std::min(210.f * scale_, room * 0.35f);
     ImGui::SetCursorPosX(ImGui::GetCursorPosX() + header);
     const float width = room - header, ruler = 20.f * scale_, bar = 60.f * scale_;
     const ImVec2 p = ImGui::GetCursorScreenPos();
@@ -83,7 +90,8 @@ void EditorUi::draw_timeline(const EditorView& in, EditorActions& out) {
     ImGui::InvisibleButton("##timeline", {width, ruler + bar}, ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonMiddle);
     const bool hovered = ImGui::IsItemHovered();
     const float mouse = io.MousePos.x;
-    const float lanes = lane_height(in.project.tracks.size(), io.DisplaySize.y) * float(in.project.tracks.size());
+    const float lanes = lane_height(in.project.tracks.size(), io.DisplaySize.y) * float(in.project.tracks.size()) +
+                        mask_height(in.project.masks.size(), io.DisplaySize.y) * float(in.project.masks.size());
     const bool over_axis = ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) && mouse >= p.x &&
                            io.MousePos.y < p.y + ruler + bar + lanes;
     if (over_axis && io.MouseWheel != 0.f) {
@@ -96,7 +104,7 @@ void EditorUi::draw_timeline(const EditorView& in, EditorActions& out) {
             length_ = next;
         }
     }
-    if (mode_ == Mode::Pan || lane_mode_ == Mode::Pan) from_ -= io.MouseDelta.x / width * length_;
+    if (mode_ == Mode::Pan || lane_mode_ == Mode::Pan || row_mode_ == RowMode::Pan) from_ -= io.MouseDelta.x / width * length_;
     from_ = std::clamp(from_, 0.0, total - length_);
     auto to_t = [&](float x) { return this->to_t(x, in.project.duration); };
 
@@ -124,6 +132,7 @@ void EditorUi::draw_timeline(const EditorView& in, EditorActions& out) {
     }
     if (ImGui::IsItemActivated()) {
         key_.reset();
+        mask_focus_ = false;
         press_x_ = mouse;
         edge_ = near;
         if (ImGui::IsMouseClicked(ImGuiMouseButton_Middle)) mode_ = Mode::Pan;
@@ -327,6 +336,7 @@ void EditorUi::draw_lanes(const EditorView& in, EditorActions& out) {
         }
         if (ImGui::IsItemActivated()) {
             active_track_ = lane_ = i;
+            select_mask({});
             key_moved_ = false;
             if (ImGui::IsMouseClicked(ImGuiMouseButton_Middle)) {
                 lane_mode_ = Mode::Pan;
@@ -485,6 +495,10 @@ void EditorUi::draw_buttons(const EditorView& in, EditorActions& out) {
     out.toggle_play = button(in.playing ? "Пауза###play" : "Играть###play", "Пробел");
     out.split = button("Разрезать", "Разрезать в месте курсора (S)");
     out.remove = button("Удалить", "Удалить выбранный кусок (Delete)", in.project.segments.size() > 1);
+    if (drawing_) ImGui::PushStyleColor(ImGuiCol_Button, kAccent);
+    const bool was_drawing = drawing_;
+    if (button("Скрыть область", "Обвести на видео то, что не должно попасть в файл (M)", in.picture.w > 0)) drawing_ = !drawing_;
+    if (was_drawing) ImGui::PopStyleColor();
     out.undo = button("Отменить", "Ctrl+Z", in.can_undo);
     out.redo = button("Вернуть", "Ctrl+Y", in.can_redo);
     ImGui::AlignTextToFramePadding();
@@ -524,7 +538,7 @@ void EditorUi::draw_buttons(const EditorView& in, EditorActions& out) {
 void EditorUi::draw_export(const EditorView& in, EditorActions& out) {
     const ImVec2 display = ImGui::GetIO().DisplaySize;
     const float pad = 16.f * scale_, w = std::min(380.f * scale_, display.x - pad * 2);
-    ImGui::SetNextWindowPos({display.x - pad, display.y - height(in.project.tracks.size(), display.y) - pad}, 0, {1, 1});
+    ImGui::SetNextWindowPos({display.x - pad, display.y - height(in.project, display.y) - pad}, 0, {1, 1});
     ImGui::SetNextWindowSize({w, 0});
     ImGui::SetNextWindowBgAlpha(0.9f);
     ImGui::Begin("##export", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |

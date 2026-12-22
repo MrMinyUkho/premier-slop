@@ -37,6 +37,7 @@ public:
     struct Item {
         std::shared_ptr<AVFrame> frame;
         int64_t time = 0;               // timeline, microseconds
+        int64_t pts = 0, end = 0;       // when the source shows this frame
         size_t segment = 0;
         int64_t segment_start = 0;
     };
@@ -58,13 +59,13 @@ public:
     std::string error() { std::lock_guard l(m_); return error_; }
 
 private:
-    bool emit(AVFrame* f, int64_t source_t, size_t seg, int64_t start) {
+    bool emit(AVFrame* f, int64_t source_t, int64_t pts, int64_t end, size_t seg, int64_t start) {
         auto mem = VideoDecoder::to_memory(f);
         if (!mem) { fail("copy from GPU"); return false; }
         std::unique_lock l(m_);
         cv_.wait(l, [this] { return queue_.size() < 8 || stop_; });
         if (stop_) return false;
-        queue_.push_back({std::move(mem), start + source_t - segments_[seg].src_in, seg, start});
+        queue_.push_back({std::move(mem), start + source_t - segments_[seg].src_in, pts, end, seg, start});
         cv_.notify_all();
         return true;
     }
@@ -91,26 +92,22 @@ private:
                     if ((cur && pts <= s.src_in + kRounding) || t == 0) break;  // otherwise the index pointed too late
                 }
             }
-            Av<AVFrame> before;       // the frame that is on screen at src_in may start earlier
             bool first = true;
             while (cur) {
-                if (pts <= s.src_in + kRounding) {
-                    before = std::move(cur);
-                } else {
-                    if (before) {
-                        if (!emit(before.get(), s.src_in, i, start)) return;
-                        before.reset();
-                        first = false;
-                    }
-                    if (pts >= s.src_out - kRounding) break;  // `cur` stays for the next piece
-                    if (!emit(cur.get(), first ? s.src_in : pts, i, start)) return;
+                const bool early = pts <= s.src_in + kRounding;
+                if (!early && pts >= s.src_out - kRounding) break;  // `cur` stays for the next piece
+                int64_t next_pts = 0;
+                const auto st = dec_.decode(next_pts);
+                if (st == VideoDecoder::Status::Error) return fail(dec_.error());
+                Av<AVFrame> next = st == VideoDecoder::Status::Frame ? dec_.take() : nullptr;
+                // The frame that is on screen at src_in may start earlier: the last such one is taken.
+                if (!early || !next || next_pts > s.src_in + kRounding) {
+                    if (!emit(cur.get(), first ? s.src_in : pts, pts, next ? next_pts : INT64_MAX, i, start)) return;
                     first = false;
                 }
-                const auto st = dec_.decode(pts);
-                if (st == VideoDecoder::Status::Error) return fail(dec_.error());
-                cur = st == VideoDecoder::Status::Frame ? dec_.take() : nullptr;
+                cur = std::move(next);
+                pts = next_pts;
             }
-            if (before && !emit(before.get(), s.src_in, i, start)) return;
         }
     }
 
@@ -267,6 +264,16 @@ void Exporter::run() {
     Result r = Result::Failed;
     std::string error = "нет подходящего энкодера";
     bool encode = true;
+    // Without the renderer the file would show what the user wanted to hide: stop instead.
+    FrameEffects* const effects = job_.project.masks.empty() ? nullptr : job_.effects.get();
+    if (!job_.project.masks.empty()) {
+        std::string reason = "нет OpenGL";
+        if (!effects || !effects->begin(reason)) {
+            error = "не удалось закрыть области: " + reason;
+            finish(r, error, temp, t0);
+            return;
+        }
+    }
     if (keeps_whole_video(job_.project)) {
         {
             std::lock_guard l(m_);
@@ -292,6 +299,11 @@ void Exporter::run() {
         std::lock_guard l(m_);
         note_ = std::format("{} не справился ({}), экспорт начат заново", spec->label, error);
     }
+    if (effects) effects->end();
+    finish(r, error, temp, t0);
+}
+
+void Exporter::finish(Result r, std::string error, const std::string& temp, Clock::time_point t0) {
     std::error_code ec;
     if (r == Result::Ok) {
         std::string target;
@@ -412,7 +424,32 @@ Exporter::Result Exporter::attempt(const EncoderSpec& spec, const std::string& t
 
     Av<SwsContext> sws;
     int64_t last = -1;
-    int64_t frames = 0;
+    int64_t frames = 0, masked = 0;
+    // The GPU draws masks while the next frames are prepared; the order of frames stays the same.
+    struct Pending { std::shared_ptr<AVFrame> frame; int64_t pts, time; std::optional<size_t> slot; };
+    std::deque<Pending> waiting;
+    static constexpr const char* kMaskError = "видеокарта не смогла закрыть области";
+    auto send_first = [&] {
+        const Pending n = std::move(waiting.front());
+        waiting.pop_front();
+        AVFrame* f = n.frame.get();
+        if (n.slot && !job_.effects->finish(*n.slot, *f)) {
+            error = kMaskError;
+            return Result::Failed;
+        }
+        f->pts = n.pts;
+        if (own_dts) sent.push_back(n.pts);
+        f->duration = 0;
+        f->pict_type = AV_PICTURE_TYPE_NONE;  // the source's key frames mean nothing here
+        f->flags &= ~AV_FRAME_FLAG_KEY;
+        if (!encode(f)) return failed(Result::EncoderFailed);
+        ++frames;
+        if (!audio.write_until(us_to_samples(n.time), out)) return failed(Result::Failed);
+        const double done = double(n.time) / double(std::max<int64_t>(1, length));
+        if (int(done * 200) != int(progress_ * 200)) wake_();
+        progress_ = done;
+        return Result::Ok;
+    };
     for (; item; item = feed.next()) {
         if (cancel_) return Result::Cancelled;
         // Both parts are rounded separately: millisecond timestamps do not add up over many cuts.
@@ -434,19 +471,27 @@ Exporter::Result Exporter::attempt(const EncoderSpec& spec, const std::string& t
             }
             f = std::move(n);
         }
-        f->pts = pts;
-        if (own_dts) sent.push_back(pts);
-        f->duration = 0;
-        f->pict_type = AV_PICTURE_TYPE_NONE;  // the source's key frames mean nothing here
-        f->flags &= ~AV_FRAME_FLAG_KEY;
-        if (!encode(f.get())) return failed(Result::EncoderFailed);
         last = pts;
-        ++frames;
-        if (!audio.write_until(us_to_samples(item->time), out)) return failed(Result::Failed);
-        const double done = double(item->time) / double(std::max<int64_t>(1, length));
-        if (int(done * 200) != int(progress_ * 200)) wake_();
-        progress_ = done;
+        Pending next{std::move(f), pts, item->time, {}};
+        if (!p.masks.empty()) {
+            if (waiting.size() == FrameEffects::kSlots)
+                if (const Result r = send_first(); r != Result::Ok) return r;
+            if (auto shapes = active_masks(p.masks, item->pts, item->end); !shapes.empty()) {
+                next.slot = size_t(masked++) % FrameEffects::kSlots;
+                // The decoder may still need the original for the frames that follow.
+                if (av_frame_make_writable(next.frame.get()) < 0) { error = "мало памяти"; return Result::Failed; }
+                if (!job_.effects->submit(*next.slot, *next.frame, std::move(shapes), dec.info().rotation)) {
+                    error = kMaskError;
+                    return Result::Failed;
+                }
+            }
+        }
+        waiting.push_back(std::move(next));
+        if (p.masks.empty())
+            if (const Result r = send_first(); r != Result::Ok) return r;
     }
+    while (!waiting.empty())
+        if (const Result r = send_first(); r != Result::Ok) return r;
     if (cancel_) return Result::Cancelled;
     if (const std::string e = feed.error(); !e.empty()) { error = e; return Result::Failed; }
     if (!encode(nullptr)) return failed(Result::EncoderFailed);
@@ -454,7 +499,7 @@ Exporter::Result Exporter::attempt(const EncoderSpec& spec, const std::string& t
     rc = av_write_trailer(mux.f);
     if (rc >= 0) rc = avio_closep(&mux.f->pb);
     if (rc < 0) { error = "ошибка записи: " + av_error(rc); return Result::Failed; }
-    log::info("export: {} frames, {:.3f} s", frames, double(length) / 1e6);
+    log::info("export: {} frames, {} with masks, {:.3f} s", frames, masked, double(length) / 1e6);
     progress_ = 1;
     return Result::Ok;
 }

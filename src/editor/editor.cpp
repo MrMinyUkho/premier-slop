@@ -233,6 +233,12 @@ void Editor::set_track(size_t index, const AudioTrack& track, bool commit) {
     project_changed(commit);
 }
 
+void Editor::set_masks(std::vector<Mask> masks, bool commit) {
+    if (!ready_) return;
+    session_.project.masks = std::move(masks);
+    if (commit) session_.history.push(project());
+}
+
 float Editor::peak(size_t track, int64_t from, int64_t to) const {
     if (!audio_->opened() || track >= project().tracks.size()) return 0;
     const auto& s = audio_->streams();

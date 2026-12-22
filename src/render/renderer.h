@@ -2,6 +2,8 @@
 #include <string>
 #include <vector>
 
+#include "render/picture.h"
+
 struct SDL_Window;
 struct SDL_GLContextState;
 struct AVFrame;
@@ -25,6 +27,9 @@ public:
     struct Rect { float x = 0, y = 0, w = 0, h = 0; };
     void begin_editor_frame(int w, int h, const Rect& area, double viewer_aspect);
     bool upload(const AVFrame& frame, int rotation);  // degrees clockwise: 0, 90, 180, 270
+    // What to hide on the uploaded frame. True if the window has to be drawn again.
+    bool set_masks(std::vector<MaskShape> masks) { return stage_.set_masks(std::move(masks), rotation_) && has_picture_; }
+    Rect picture_rect(const Rect& area) const;        // where the uploaded frame is drawn; empty without one
     void drop_picture() { has_picture_ = false; }
     void swap();
     void clear_video() { has_video_ = false; }
@@ -34,13 +39,9 @@ public:
 
 private:
     void clear(int w, int h);
-    bool make_programs();
-    bool make_picture(int w, int h);
 
-    unsigned to_linear_ = 0, to_screen_ = 0, vao_ = 0, picture_fbo_ = 0, picture_ = 0;
-    unsigned planes_[3] = {};
-    struct PlaneSize { int w = 0, h = 0, format = 0; } plane_size_[3];
-    int picture_w_ = 0, picture_h_ = 0, rotation_ = 0;
+    PictureStage stage_;
+    int rotation_ = 0;
     double picture_aspect_ = 1;
     bool has_picture_ = false;
 

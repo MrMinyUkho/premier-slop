@@ -49,17 +49,24 @@ target_link_libraries(ps_editor PUBLIC ps_core ps_edit_model ffmpeg PRIVATE mini
 add_library(ps_export STATIC src/export/encoders.cpp src/export/exporter.cpp)
 target_link_libraries(ps_export PUBLIC ps_editor)
 
+add_library(ps_render STATIC
+  src/render/gl.cpp
+  src/render/picture.cpp
+  src/render/renderer.cpp
+  src/render/export_renderer.cpp)
+target_link_libraries(ps_render PUBLIC ps_core ps_edit_model ffmpeg SDL3::SDL3-static opengl32)
+
 add_executable(premier-slop WIN32
   src/app/main.cpp
   src/app/app.cpp
   src/app/bench.cpp
-  src/render/renderer.cpp
   src/ui/player_ui.cpp
   src/ui/editor_ui.cpp
+  src/ui/mask_ui.cpp
   src/app/editor_mode.cpp
   src/viewer/mpv_api.cpp
   src/viewer/viewer.cpp)
-target_link_libraries(premier-slop PRIVATE ps_core ps_export imgui SDL3::SDL3-static mpv_headers opengl32)
+target_link_libraries(premier-slop PRIVATE ps_core ps_export ps_render imgui mpv_headers)
 add_custom_command(TARGET premier-slop POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_if_different "${MPV_DLL}" ${FFMPEG_DLLS} "$<TARGET_FILE_DIR:premier-slop>"
   VERBATIM)
@@ -69,7 +76,7 @@ add_executable(ps_tests tests/tests.cpp)
 target_link_libraries(ps_tests PRIVATE ps_core advapi32)
 add_test(NAME ps_tests COMMAND ps_tests)
 
-add_executable(ps_ui_tests tests/ui_tests.cpp src/ui/player_ui.cpp src/ui/editor_ui.cpp)
+add_executable(ps_ui_tests tests/ui_tests.cpp src/ui/player_ui.cpp src/ui/editor_ui.cpp src/ui/mask_ui.cpp)
 target_link_libraries(ps_ui_tests PRIVATE ps_core ps_edit_model imgui)
 add_test(NAME ps_ui_tests COMMAND ps_ui_tests)
 
@@ -86,6 +93,12 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/testdata/clip1_multitrack.mp4")
   endforeach()
   add_executable(ps_export_tests tests/export_tests.cpp)
   target_link_libraries(ps_export_tests PRIVATE ps_export)
+  # Masks need OpenGL, but no visible window.
+  add_executable(ps_mask_tests tests/mask_tests.cpp)
+  target_link_libraries(ps_mask_tests PRIVATE ps_export ps_render)
+  foreach(part gpu export)
+    add_test(NAME ps_mask_${part} COMMAND ps_mask_tests "${CMAKE_SOURCE_DIR}/testdata" ${part})
+  endforeach()
   foreach(part encoders sources copy behaviour)
     add_test(NAME ps_export_${part} COMMAND ps_export_tests "${CMAKE_SOURCE_DIR}/testdata" ${part})
   endforeach()

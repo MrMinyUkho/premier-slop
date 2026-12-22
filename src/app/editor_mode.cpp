@@ -1,15 +1,19 @@
 #include "app/editor_mode.h"
 
 #include <SDL3/SDL_scancode.h>
+#include <imgui.h>
 
 #include "app/log.h"
 #include "platform/platform.h"
+#include "render/export_renderer.h"
 
 namespace ps {
 
 EditorMode::EditorMode(Settings& settings, Renderer& renderer, std::function<void()> wake)
     : settings_(settings), renderer_(renderer), wake_(std::move(wake)) {}
 EditorMode::~EditorMode() = default;
+
+void EditorMode::shutdown() { exporter_.reset(); }
 
 void EditorMode::enter(const std::string& path, double seconds) {
     if (editor_) return;
@@ -42,6 +46,7 @@ double EditorMode::leave() {
     if (!editor_) return 0;
     editor_->pause();
     editor_->drop_edge();
+    ui_.set_drawing(false);
     const double at = double(editor_->cursor()) / 1e6;
     if (editor_->ready()) session_ = editor_->session();
     closing_.push_back(std::async(std::launch::async, [e = std::shared_ptr<Editor>(std::move(editor_))]() mutable { e.reset(); }));
@@ -50,7 +55,7 @@ double EditorMode::leave() {
 }
 
 Renderer::Rect EditorMode::video_area(int w, int h) const {
-    return {0, 0, float(w), std::max(1.f, float(h) - ui_.height(editor_ && editor_->ready() ? editor_->project().tracks.size() : 0, float(h)))};
+    return {0, 0, float(w), std::max(1.f, float(h) - (editor_ && editor_->ready() ? ui_.height(editor_->project(), float(h)) : ui_.height(0, float(h))))};
 }
 
 bool EditorMode::tick() {
@@ -73,6 +78,7 @@ bool EditorMode::tick() {
         const AVFrame& f = *editor_->frame()->data;
         if (!renderer_.upload(f, editor_->video().info().rotation)) log::error("editor: the frame was not uploaded");
     }
+    if (const auto& f = editor_->frame()) redraw |= renderer_.set_masks(active_masks(editor_->project().masks, f->pts, f->end));
     if (editor_->frame_is_exact()) {
         if (first_frame_pending_) {
             first_frame_pending_ = seek_pending_ = false;
@@ -101,11 +107,17 @@ void EditorMode::poll_background() {
 
 void EditorMode::draw_ui() {
     if (!editor_) return;
+    const ImVec2 size = ImGui::GetIO().DisplaySize;
+    const Renderer::Rect r = renderer_.picture_rect(video_area(int(size.x), int(size.y)));
+    const auto& frame = editor_->frame();
     const EditorActions a = ui_.draw({editor_->project(), editor_->ready(), editor_->cursor(),
                                       editor_->playing(), editor_->can_undo(),
                                       editor_->can_redo(), editor_->selected(), encoders_, settings_.encoder,
                                       settings_.quality, export_view_, editor_->video().opened() ? editor_->video().info().audio_names : std::vector<std::string>{},
-                                      [this](size_t t, int64_t from, int64_t to) { return editor_->peak(t, from, to); }});
+                                      [this](size_t t, int64_t from, int64_t to) { return editor_->peak(t, from, to); },
+                                      {r.x, r.y, r.w, r.h}, frame ? frame->pts : 0, frame ? frame->end : 0});
+    if (a.pause) editor_->pause();
+    if (a.masks) apply_masks(*a.masks, a.commit_masks);
     if (a.track) apply_track(*a.track, a.commit_track);
     if (a.toggle_play) editor_->toggle_play();
     if (a.split && editor_->split()) log_edit("split");
@@ -133,6 +145,14 @@ void EditorMode::draw_ui() {
         export_view_ = {};
     }
     if (a.exit) exit_ = true;
+}
+
+void EditorMode::apply_masks(std::vector<Mask> masks, bool commit) {
+    editor_->set_masks(std::move(masks), commit);
+    if (!commit) return;
+    size_t keys = 0;
+    for (const Mask& m : editor_->project().masks) keys += m.keys.size();
+    log::info("editor: masks: {}, {} keys", editor_->project().masks.size(), keys);
 }
 
 void EditorMode::apply_track(const EditorActions::TrackEdit& e, bool commit) {
@@ -168,6 +188,11 @@ bool EditorMode::key(int code, bool shift, bool ctrl, bool repeat) {
         case SDL_SCANCODE_S: if (!repeat && editor_->split()) log_edit("split"); return true;
         case SDL_SCANCODE_K:
             if (repeat || !editor_->ready()) return true;
+            if (ui_.mask_selected(editor_->project())) {
+                if (const auto& f = editor_->frame())
+                    if (auto m = ui_.add_mask_key(editor_->project(), f->pts, f->end)) apply_masks(std::move(*m), true);
+                return true;
+            }
             if (const auto e = ui_.add_key(editor_->project(), editor_->cursor())) apply_track(*e, true);
             return true;
         case SDL_SCANCODE_DELETE:
@@ -176,7 +201,17 @@ bool EditorMode::key(int code, bool shift, bool ctrl, bool repeat) {
                 apply_track(*e, true);
                 return true;
             }
-            if ( editor_->remove_selected()) log_edit("remove"); return true;
+            if (auto m = ui_.delete_mask(editor_->project())) {
+                apply_masks(std::move(*m), true);
+                return true;
+            }
+            if (editor_->remove_selected()) log_edit("remove");
+            return true;
+        case SDL_SCANCODE_M: if (!repeat && editor_->ready()) ui_.set_drawing(!ui_.drawing()); return true;
+        case SDL_SCANCODE_ESCAPE:
+            if (!ui_.drawing()) return false;
+            ui_.set_drawing(false);
+            return true;
         case SDL_SCANCODE_I: if (!repeat && editor_->trim_before()) log_edit("trim before"); return true;
         case SDL_SCANCODE_O: if (!repeat && editor_->trim_after()) log_edit("trim after"); return true;
         case SDL_SCANCODE_E: if (!repeat) exit_ = true; return true;
@@ -202,6 +237,15 @@ void EditorMode::start_export() {
     }
     editor_->pause();
     ExportJob job;
+    if (!editor_->project().masks.empty()) {
+        std::string error;
+        job.effects = make_export_renderer(error);
+        if (!job.effects) {
+            log::error("export: no renderer for masks: {}", error);
+            message_ = {"Экспорт не начат: видеокарта не может закрыть области\n" + error, true};
+            return;
+        }
+    }
     job.project = editor_->project();
     job.output = default_export_path(session_.path);
     job.quality = Quality(settings_.quality);
