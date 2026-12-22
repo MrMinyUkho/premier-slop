@@ -15,12 +15,11 @@
 #include "viewer/audio_graph.h"
 #include "viewer/folder_list.h"
 
+#include "check.h"
+
 using namespace ps;
 namespace fs = std::filesystem;
 
-static int failures = 0;
-#define CHECK(x) \
-    do { if (!(x)) { ++failures; std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #x); } } while (0)
 
 static fs::path temp_dir() {
     static const fs::path d = [] {
@@ -37,8 +36,12 @@ static void test_settings() {
     s.single_instance = false;
     s.window_w = 1600;
     s.maximized = true;
+    s.encoder = "h264_qsv";
+    s.quality = 2;
     const Settings r = Settings::parse(s.to_json());
     CHECK(r.volume == 37.5f && !r.single_instance && r.mix_audio && r.window_w == 1600 && r.maximized);
+    CHECK(r.encoder == "h264_qsv" && r.quality == 2);
+    CHECK(Settings::parse("{\"encoder\": \"a b\", \"quality\": 9}").encoder == "auto");
     const Settings bad = Settings::parse("{\"volume\": 9999, \"window_w\": \"x\", \"mix_audio\": maybe");
     CHECK(bad.volume == 100.f && bad.window_w == 1280 && bad.mix_audio);
     CHECK(Settings::parse("").window_h == 720);

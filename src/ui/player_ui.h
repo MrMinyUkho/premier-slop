@@ -35,6 +35,7 @@ public:
 
     // Builds the UI inside an ImGui frame.
     UiActions draw(const UiInput& in);
+    void draw_messages();                // only the toast, for the editor
     // True if there is something to draw besides the video.
     bool visible() const;
     // Milliseconds until the picture changes by itself, or -1.

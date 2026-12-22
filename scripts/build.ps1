@@ -8,5 +8,5 @@ try {
         cmake --preset $Preset; if ($LASTEXITCODE) { exit $LASTEXITCODE }
     }
     cmake --build --preset $Preset; if ($LASTEXITCODE) { exit $LASTEXITCODE }
-    if ($Test) { ctest --preset $Preset; exit $LASTEXITCODE }
+    if ($Test) { ctest --preset $Preset -j 3; exit $LASTEXITCODE }
 } finally { Pop-Location }

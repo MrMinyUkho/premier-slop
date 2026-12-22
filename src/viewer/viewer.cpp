@@ -90,6 +90,8 @@ bool Viewer::start(bool mix_audio, float volume, const MpvOptions& extra, std::s
     }
     ok(mpv.observe_property(mpv_, 0, "time-pos", MPV_FORMAT_DOUBLE), "observe time-pos");
     ok(mpv.observe_property(mpv_, 0, "duration", MPV_FORMAT_DOUBLE), "observe duration");
+    ok(mpv.observe_property(mpv_, 0, "dwidth", MPV_FORMAT_DOUBLE), "observe dwidth");
+    ok(mpv.observe_property(mpv_, 0, "dheight", MPV_FORMAT_DOUBLE), "observe dheight");
     ok(mpv.observe_property(mpv_, 0, "pause", MPV_FORMAT_FLAG), "observe pause");
     ok(mpv.observe_property(mpv_, 0, "eof-reached", MPV_FORMAT_FLAG), "observe eof-reached");
     ok(mpv.observe_property(mpv_, 0, "hwdec-current", MPV_FORMAT_STRING), "observe hwdec-current");
@@ -336,6 +338,9 @@ void Viewer::on_property(const mpv_event& e) {
             important = state_.paused || !state_.has_video;
         } else if (name == "duration") {
             state_.duration = d;
+        } else if (name == "dwidth" || name == "dheight") {
+            (name == "dwidth" ? state_.width : state_.height) = d;
+            important = false;
         } else if (name == "pause") {
             state_.paused = f;
         } else if (name == "eof-reached") {

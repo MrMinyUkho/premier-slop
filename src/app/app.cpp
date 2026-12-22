@@ -40,7 +40,8 @@ void App::post_open(const std::string& path) {
 }
 
 App::App(Options options, Settings settings)
-    : options_(std::move(options)), settings_(settings), viewer_(wake), folder_(wake) {
+    : options_(std::move(options)), settings_(settings), viewer_(wake), folder_(wake),
+      editor_(settings_, renderer_, wake) {
     settings_path_ = platform::data_dir() + "/settings.json";
 }
 
@@ -103,6 +104,7 @@ bool App::init(std::string& error) {
     ImGui::GetIO().IniFilename = nullptr;
     ui_.load_fonts();
     ui_.set_scale(SDL_GetWindowDisplayScale(window_));
+    editor_.set_scale(SDL_GetWindowDisplayScale(window_));
     ImGui_ImplSDL3_InitForOpenGL(window_, SDL_GL_GetCurrentContext());
     ImGui_ImplOpenGL3_Init("#version 330 core");
     imgui_ready_ = true;
@@ -153,7 +155,11 @@ int App::run() {
         }
         const bool shown = frame();
         if (bench_ && !bench_->step(state_, shown)) running_ = false;
-        if (!options_.shot.empty() && frames_shown_ >= 30) {
+        if (options_.edit && !editor_.active() && frames_shown_ >= 1) {
+            options_.edit = false;
+            enter_editor();
+        }
+        if (!options_.shot.empty() && !options_.edit && (editor_.active() ? editor_.settled() : frames_shown_ >= 30)) {
             save_shot();
             running_ = false;
         }
@@ -170,7 +176,7 @@ int App::run() {
 }
 
 int App::wait_timeout() const {
-    if (redraw_ > 0) return 0;
+    if (redraw_ > 0 || editor_.playing()) return 0;
     if (bench_ || !options_.shot.empty()) return 5;
     return ui_.next_change_ms();
 }
@@ -203,6 +209,31 @@ bool App::frame() {
         in_frame_ = false;
         return false;
     }
+    if (editor_.active()) {
+        // The viewer is paused under the editor; its last frame is shown until the editor has one.
+        if (new_frame) viewer_.skip_frame();
+        width_ = w;
+        height_ = h;
+        const bool changed = editor_.tick();
+        show_editor_message();
+        if (changed || resized || redraw_ > 0) {
+            renderer_.begin_editor_frame(w, h, editor_.video_area(w, h), state_.height > 0 ? state_.width / state_.height : 0);
+            ImGui_ImplOpenGL3_NewFrame();
+            ImGui_ImplSDL3_NewFrame();
+            ImGui::NewFrame();
+            editor_.draw_ui();
+            ui_.draw_messages();
+            ImGui::Render();
+            ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+            if (redraw_ > 0) --redraw_;
+            renderer_.swap();
+        }
+        if (editor_.wants_exit()) leave_editor();
+        in_frame_ = false;
+        return false;
+    }
+    editor_.poll_background();
+    show_editor_message();
     if (new_frame || (resized && renderer_.has_video())) {
         const bool drawn = viewer_.render(renderer_.video_target(w, h), resized);
         if (drawn) renderer_.set_has_video();
@@ -237,7 +268,39 @@ bool App::frame() {
 
 // ---------------------------------------------------------------- actions
 
+void App::show_editor_message() {
+    auto m = editor_.take_message();
+    if (m.text.empty()) return;
+    ui_.toast(std::move(m.text), m.error);
+    redraw_ = std::max(redraw_, 2);
+}
+
+void App::enter_editor() {
+    if (editor_.active() || !state_.loaded || !state_.has_video) return;
+    viewer_.set_paused(true);
+    log::info("editor: open {} at {:.3f}", current_, state_.time);
+    editor_.enter(current_, state_.time);
+    redraw_ = std::max(redraw_, 3);
+}
+void App::leave_editor() {
+    if (!editor_.active()) return;
+    viewer_.seek_to(editor_.leave(), true);
+    redraw_ = std::max(redraw_, 3);
+    ui_.poke();
+}
+
+bool App::confirm_quit() {
+    if (!editor_.exporting()) return true;
+    const SDL_MessageBoxButtonData buttons[] = {{SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 0, "Продолжить экспорт"},
+                                                {0, 1, "Закрыть"}};
+    const SDL_MessageBoxData box{SDL_MESSAGEBOX_WARNING, window_, "premier-slop",
+                                 "Экспорт ещё идёт. Закрыть программу и отменить его?", 2, buttons, nullptr};
+    int id = 1;
+    return !SDL_ShowMessageBox(&box, &id) || id == 1;
+}
+
 void App::open(const std::string& path) {
+    if (editor_.active()) editor_.leave();
     current_ = platform::absolute_path(path);
     files_ready_ = false;
     pending_step_ = 0;
@@ -314,6 +377,7 @@ void App::change_speed(int direction) {
 void App::set_volume(float volume) {
     settings_.volume = std::clamp(volume, 0.f, 100.f);
     viewer_.set_volume(settings_.volume);
+    editor_.set_volume(settings_.volume);
 }
 
 void App::apply(const UiActions& a) {
@@ -352,21 +416,24 @@ void App::handle_event(const SDL_Event& e) {
     ImGui_ImplSDL3_ProcessEvent(&e);
     redraw_ = std::max(redraw_, 3);
     switch (e.type) {
-        case SDL_EVENT_QUIT: running_ = false; break;
+        case SDL_EVENT_QUIT: running_ = !confirm_quit(); break;
         case SDL_EVENT_KEY_DOWN: handle_key(e); break;
         case SDL_EVENT_MOUSE_MOTION:
             if (e.motion.xrel != 0 || e.motion.yrel != 0) ui_.poke();
             break;
         case SDL_EVENT_WINDOW_MOUSE_LEAVE: ui_.hide(); break;
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
-            if (e.button.button == SDL_BUTTON_LEFT && e.button.clicks == 2 && !ImGui::GetIO().WantCaptureMouse)
+            if (!editor_.active() && e.button.button == SDL_BUTTON_LEFT && e.button.clicks == 2 && !ImGui::GetIO().WantCaptureMouse)
                 toggle_fullscreen();
             break;
         case SDL_EVENT_DROP_FILE:
             if (e.drop.data) open(e.drop.data);
             SDL_RaiseWindow(window_);
             break;
-        case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED: ui_.set_scale(SDL_GetWindowDisplayScale(window_)); break;
+        case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED: 
+            ui_.set_scale(SDL_GetWindowDisplayScale(window_));
+            editor_.set_scale(SDL_GetWindowDisplayScale(window_));
+            break;
         default: break;
     }
 }
@@ -376,6 +443,7 @@ void App::handle_key(const SDL_Event& e) {
     const bool ctrl = (e.key.mod & SDL_KMOD_CTRL) != 0;
     if (e.key.mod & SDL_KMOD_ALT) return;
     // Physical keys: shortcuts must work with the Russian layout too.
+    if (editor_.key(e.key.scancode, shift, ctrl, e.key.repeat)) return;
     if (ctrl) {
         if (e.key.scancode == SDL_SCANCODE_O && !e.key.repeat) show_open_dialog();
         return;
@@ -402,9 +470,10 @@ void App::handle_key(const SDL_Event& e) {
         case SDL_SCANCODE_UP: volume(5); break;
         case SDL_SCANCODE_DOWN: volume(-5); break;
         case SDL_SCANCODE_F: if (!e.key.repeat) toggle_fullscreen(); break;
-        case SDL_SCANCODE_E: if (!e.key.repeat) ui_.toast("Редактор появится на этапе 2"); break;
+        case SDL_SCANCODE_E: if (!e.key.repeat) enter_editor(); break;
         case SDL_SCANCODE_ESCAPE:
             if (SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN) toggle_fullscreen();
+            else leave_editor();
             break;
         default: break;
     }
@@ -413,12 +482,14 @@ void App::handle_key(const SDL_Event& e) {
 void App::save_shot() {
     ui_.poke();
     redraw_ = 3;
-    renderer_.begin_frame(width_, height_);
+    if (editor_.active()) renderer_.begin_editor_frame(width_, height_, editor_.video_area(width_, height_), 0);
+    else renderer_.begin_frame(width_, height_);
     for (int i = 0; i < 3; ++i) {
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplSDL3_NewFrame();
         ImGui::NewFrame();
-        ui_.draw({state_, settings_.volume, speed_, false, !current_.empty()});
+        if (editor_.active()) editor_.draw_ui();
+        else ui_.draw({state_, settings_.volume, speed_, false, !current_.empty()});
         ImGui::Render();
     }
     ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());

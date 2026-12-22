@@ -1,6 +1,7 @@
 #include "app/settings.h"
 
 #include <algorithm>
+#include <cctype>
 #include <charconv>
 #include <format>
 #include <fstream>
@@ -46,14 +47,20 @@ Settings Settings::parse(const std::string& json) {
     read(json, "window_w", s.window_w, 320, 16384);
     read(json, "window_h", s.window_h, 180, 16384);
     read(json, "maximized", s.maximized);
+    read(json, "quality", s.quality, 0, 2);
+    // Encoder names are plain identifiers, so escapes are not needed.
+    if (auto v = raw_value(json, "encoder"); v && v->size() > 2 && v->front() == '"' && v->back() == '"' &&
+        std::all_of(v->begin() + 1, v->end() - 1, [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; }))
+        s.encoder = v->substr(1, v->size() - 2);
     return s;
 }
 
 std::string Settings::to_json() const {
     return std::format(
         "{{\n  \"volume\": {},\n  \"single_instance\": {},\n  \"mix_audio\": {},\n"
-        "  \"window_w\": {},\n  \"window_h\": {},\n  \"maximized\": {}\n}}\n",
-        volume, single_instance, mix_audio, window_w, window_h, maximized);
+        "  \"window_w\": {},\n  \"window_h\": {},\n  \"maximized\": {},\n"
+        "  \"encoder\": \"{}\",\n  \"quality\": {}\n}}\n",
+        volume, single_instance, mix_audio, window_w, window_h, maximized, encoder, quality);
 }
 
 Settings Settings::load(const std::string& path) {

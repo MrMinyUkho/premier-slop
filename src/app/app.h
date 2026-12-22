@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "app/bench.h"
+#include "app/editor_mode.h"
 #include "app/settings.h"
 #include "platform/platform.h"
 #include "render/renderer.h"
@@ -21,6 +22,7 @@ struct Options {
     bool bench = false;
     bool no_warm_up = false;   // for comparison in measurements
     Viewer::MpvOptions mpv;    // --mpv name=value, may be repeated
+    bool edit = false;         // --edit: open the editor right after the first frame
     std::string shot;          // --shot out.png: save the window shortly after the first frame and quit
 };
 
@@ -42,6 +44,10 @@ private:
     void handle_event(const SDL_Event& e);
     void handle_key(const SDL_Event& e);
     void apply(const UiActions& a);
+    void show_editor_message();
+    void enter_editor();
+    void leave_editor();
+    bool confirm_quit();
     void toggle_pause();
     void toggle_fullscreen();
     void change_speed(int direction);
@@ -62,6 +68,7 @@ private:
     Viewer viewer_;
     FolderScanner folder_;
     std::unique_ptr<Bench> bench_;
+    EditorMode editor_;
 
     ViewerState state_;
     std::vector<std::string> files_;

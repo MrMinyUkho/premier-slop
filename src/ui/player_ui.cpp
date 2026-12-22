@@ -120,6 +120,13 @@ UiActions PlayerUi::draw(const UiInput& in) {
     return out;
 }
 
+void PlayerUi::draw_messages() {
+    if (Clock::now() >= toast_until_) toast_.clear();
+    held_ = false;
+    show_until_ = {};
+    if (!toast_.empty()) draw_toast();
+}
+
 void PlayerUi::draw_seek_bar(const UiInput& in, UiActions& out, float width) {
     const float height = 20.f * scale_;
     const ImVec2 p = ImGui::GetCursorScreenPos();

@@ -9,6 +9,11 @@ namespace ps::platform {
 double process_age_ms();       // time since the OS created the process
 std::string exe_path();
 std::string data_dir();        // settings and logs; PREMIER_SLOP_DATA_DIR overrides it
+uint64_t available_memory();   // free RAM, bytes
+std::string gpu_id();          // video cards with driver versions
+// Fails if the target exists.
+bool rename_no_replace(const std::string& from, const std::string& to);
+void show_in_folder(const std::string& path);
 std::string absolute_path(const std::string& path);
 std::string ui_font_path();
 std::string icon_font_path();

@@ -10,6 +10,8 @@ struct Settings {
     int window_w = 1280;
     int window_h = 720;
     bool maximized = false;
+    std::string encoder = "auto";  // or an FFmpeg encoder name
+    int quality = 0;            // of the export: 0 high, 1 medium, 2 small
 
     // Flat JSON object. Unknown keys and broken values are ignored, defaults stay in place.
     static Settings parse(const std::string& json);

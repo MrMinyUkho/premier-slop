@@ -28,6 +28,11 @@ ps_pin(ffmpeg ffmpeg-n9.1-7-gb19b76de55-win64-gpl-shared-9.1.zip
   https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n9.1-7-gb19b76de55-win64-gpl-shared-9.1.zip
   65b78c3dd8e2885e1ac98f8ff39ae04fde4d88e9373fe30f24b87a4644ff3df4)
 
+# miniaudio 0.11.26 (public domain / MIT-0), a single header
+ps_pin(miniaudio miniaudio-0.11.26.h
+  https://raw.githubusercontent.com/mackron/miniaudio/0.11.26/miniaudio.h
+  6b376c7fbb1352ba1e0e432ab66069b335ea9405e45cb6c30b97ef0f3c9c3e0e)
+
 function(ps_fetch out_var name)
   set(archive "${PS_CACHE}/${PS_${name}_FILE}")
   set(sha "${PS_${name}_SHA256}")
@@ -57,7 +62,12 @@ function(ps_fetch out_var name)
     endif()
     message(STATUS "${name}: unpacking")
     file(REMOVE_RECURSE "${dir}.tmp")
-    file(ARCHIVE_EXTRACT INPUT "${archive}" DESTINATION "${dir}.tmp")
+    file(MAKE_DIRECTORY "${dir}.tmp")
+    if(archive MATCHES "\\.h$")
+      file(COPY_FILE "${archive}" "${dir}.tmp/${name}.h")
+    else()
+      file(ARCHIVE_EXTRACT INPUT "${archive}" DESTINATION "${dir}.tmp")
+    endif()
     file(RENAME "${dir}.tmp" "${dir}")
   endif()
 

@@ -30,6 +30,7 @@ struct ViewerState {
     bool paused = false;
     bool eof = false;
     double time = 0, duration = 0;
+    double width = 0, height = 0;   // display size of the video
     std::vector<AudioTrackInfo> audio;
     int64_t audio_id = 0;   // 0: all tracks are mixed
     std::string error;      // text for the user; error_serial changes with every new error

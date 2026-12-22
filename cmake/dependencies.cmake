@@ -23,14 +23,32 @@ target_include_directories(imgui SYSTEM PUBLIC ${IMGUI_DIR} ${IMGUI_DIR}/backend
 target_compile_definitions(imgui PUBLIC IMGUI_DISABLE_OBSOLETE_FUNCTIONS)
 target_link_libraries(imgui PUBLIC SDL3::SDL3-static)
 
+# --- FFmpeg for the editor and export. The DLLs are delay-loaded: watching a video must not wait for them.
+add_library(ffmpeg INTERFACE)
+if(WIN32)
+  ps_fetch(FFMPEG_DIR ffmpeg)
+  target_include_directories(ffmpeg SYSTEM INTERFACE ${FFMPEG_DIR}/include)
+  target_link_directories(ffmpeg INTERFACE ${FFMPEG_DIR}/lib)
+  target_link_libraries(ffmpeg INTERFACE avformat avcodec swresample swscale avutil delayimp)
+  file(GLOB FFMPEG_DLLS "${FFMPEG_DIR}/bin/avformat-*.dll" "${FFMPEG_DIR}/bin/avcodec-*.dll"
+    "${FFMPEG_DIR}/bin/avutil-*.dll" "${FFMPEG_DIR}/bin/swresample-*.dll" "${FFMPEG_DIR}/bin/swscale-*.dll")
+  foreach(dll ${FFMPEG_DLLS})
+    get_filename_component(dll_name "${dll}" NAME)
+    target_link_options(ffmpeg INTERFACE "/DELAYLOAD:${dll_name}")
+  endforeach()
+endif()
+
+# --- miniaudio: sound output of the editor
+ps_fetch(MINIAUDIO_DIR miniaudio)
+add_library(miniaudio INTERFACE)
+target_include_directories(miniaudio SYSTEM INTERFACE ${MINIAUDIO_DIR})
+
 # --- libmpv is loaded at run time, only headers are needed to build.
 add_library(mpv_headers INTERFACE)
 if(WIN32)
   ps_fetch(MPV_DIR mpv)
   target_include_directories(mpv_headers SYSTEM INTERFACE ${MPV_DIR}/include)
   set(MPV_DLL "${MPV_DIR}/libmpv-2.dll")
-  # Stage 1 only uses ffmpeg.exe to generate test clips.
-  ps_fetch(FFMPEG_DIR ffmpeg)
 else()
   find_package(PkgConfig REQUIRED)
   pkg_check_modules(MPV REQUIRED mpv)

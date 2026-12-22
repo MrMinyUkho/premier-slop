@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <audioclient.h>
 #include <d3d11.h>
+#include <dxgi.h>
 #include <mmdeviceapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -70,6 +71,43 @@ std::string data_dir() {
     const DWORD n = GetEnvironmentVariableW(L"PREMIER_SLOP_DATA_DIR", buf, 32768);
     if (n > 0 && n < 32768) return narrow(buf);
     return narrow(known_folder(FOLDERID_LocalAppData) + L"\\premier-slop");
+}
+
+uint64_t available_memory() {
+    MEMORYSTATUSEX m{};
+    m.dwLength = sizeof m;
+    return GlobalMemoryStatusEx(&m) ? m.ullAvailPhys : 0;
+}
+
+std::string gpu_id() {
+    std::string out;
+    Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return out;
+    Microsoft::WRL::ComPtr<IDXGIAdapter1> a;
+    for (UINT i = 0; factory->EnumAdapters1(i, a.ReleaseAndGetAddressOf()) == S_OK; ++i) {
+        DXGI_ADAPTER_DESC1 d{};
+        a->GetDesc1(&d);
+        LARGE_INTEGER v{};
+        a->CheckInterfaceSupport(__uuidof(IDXGIDevice), &v);
+        out += std::format("{:x}:{:x}:{:x} ", d.VendorId, d.DeviceId, uint64_t(v.QuadPart));
+    }
+    return out;
+}
+
+bool rename_no_replace(const std::string& from, const std::string& to) {
+    return MoveFileExW(widen(from).c_str(), widen(to).c_str(), 0) != 0;
+}
+
+void show_in_folder(const std::string& path) {
+    // The shell may need a moment to open a window, so the UI does not wait for it.
+    std::thread([w = to_path(path).make_preferred().wstring()] {
+        if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return;
+        if (PIDLIST_ABSOLUTE id = ILCreateFromPathW(w.c_str())) {
+            SHOpenFolderAndSelectItems(id, 0, nullptr, 0);
+            ILFree(id);
+        }
+        CoUninitialize();
+    }).detach();
 }
 
 std::string absolute_path(const std::string& path) {

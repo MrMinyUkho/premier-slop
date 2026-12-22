@@ -15,6 +15,7 @@ endif()
 
 ps_fetch(_ sdl3)
 ps_fetch(_ imgui)
+ps_fetch(_ miniaudio)
 if(CMAKE_HOST_WIN32)
   ps_fetch(_ mpv)
   ps_fetch(_ ffmpeg)

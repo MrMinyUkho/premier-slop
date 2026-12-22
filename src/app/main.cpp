@@ -28,6 +28,7 @@ int main(int argc, char** argv) {  // SDL converts arguments to UTF-8
         if (a == "--register") return associations(true);
         if (a == "--unregister") return associations(false);
         if (a == "--bench") options.bench = true;
+        else if (a == "--edit") options.edit = true;
         else if (a == "--no-warm-up") options.no_warm_up = true;
         else if (a == "--shot" && i + 1 < argc) options.shot = platform::absolute_path(argv[++i]);
         else if (a == "--mpv" && i + 1 < argc) {
