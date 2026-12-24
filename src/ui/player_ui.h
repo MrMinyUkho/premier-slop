@@ -2,6 +2,7 @@
 #include <optional>
 #include <string>
 
+#include "app/settings.h"
 #include "app/util.h"
 #include "viewer/viewer.h"
 
@@ -14,6 +15,8 @@ struct UiActions {
     std::optional<float> volume;
     std::optional<double> speed;
     std::optional<int64_t> audio;
+    std::optional<Repeat> repeat;
+    std::optional<bool> shuffle;
 };
 
 struct UiInput {
@@ -22,6 +25,8 @@ struct UiInput {
     double speed;
     bool fullscreen;
     bool has_file;
+    Repeat repeat = Repeat::Off;
+    bool shuffle = false;
 };
 
 class PlayerUi {
@@ -38,6 +43,7 @@ public:
     void draw_messages();                // only the toast, for the editor
     // True if there is something to draw besides the video.
     bool visible() const;
+    bool dragging() const { return dragging_; }  // the seek bar
     // Milliseconds until the picture changes by itself, or -1.
     int next_change_ms() const;
 
@@ -58,6 +64,7 @@ private:
     Clock::time_point drag_released_{};
 };
 
+inline Repeat next_repeat(Repeat r) { return Repeat((int(r) + 1) % 3); }
 std::string format_time(double seconds, bool with_hours);
 
 }  // namespace ps

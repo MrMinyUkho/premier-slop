@@ -1,6 +1,7 @@
 // Plain test runner: no framework, no window.
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <fstream>
@@ -36,13 +37,15 @@ static void test_settings() {
     s.single_instance = false;
     s.window_w = 1600;
     s.maximized = true;
+    s.repeat = Repeat::Folder;
+    s.shuffle = true;
     s.exporting = {true, "av1", "nvenc", 2, false, "mp3"};
     const Settings r = Settings::parse(s.to_json());
-    CHECK(r.volume == 37.5f && !r.single_instance && r.mix_audio && r.window_w == 1600 && r.maximized);
+    CHECK(r.volume == 37.5f && !r.single_instance && r.repeat == Repeat::Folder && r.shuffle && r.window_w == 1600 && r.maximized);
     CHECK(r.exporting == s.exporting);
     CHECK(Settings::parse("{\"renderer\": \"a b\", \"quality\": 9}").exporting == ExportSettings{});
-    const Settings bad = Settings::parse("{\"volume\": 9999, \"window_w\": \"x\", \"mix_audio\": maybe");
-    CHECK(bad.volume == 100.f && bad.window_w == 1280 && bad.mix_audio);
+    const Settings bad = Settings::parse("{\"volume\": 9999, \"window_w\": \"x\", \"shuffle\": maybe, \"repeat\": \"x\"");
+    CHECK(bad.volume == 100.f && bad.window_w == 1280 && !bad.shuffle && bad.repeat == Repeat::Off);
     CHECK(Settings::parse("").window_h == 720);
 
     const std::string file = to_utf8(temp_dir() / u8"настройки" / "settings.json");
@@ -84,8 +87,51 @@ static void test_folder_list() {
     // clip5 was deleted: neighbours are clip2 and clip10
     CHECK(neighbour(list, at(u8"clip5.mp4"), 1) == list[2]);
     CHECK(neighbour(list, at(u8"clip5.mp4"), -1) == list[1]);
-    CHECK(neighbour({}, list[0], 1).empty());
+    CHECK(neighbour({}, list[0], 1).empty() && neighbour({}, list[0], 1, true).empty());
+    CHECK(neighbour(list, list[3], 1, true) == list[0] && neighbour(list, list[0], -1, true) == list[3]);
     CHECK(scan_folder(to_utf8(dir / "missing" / "a.mp4")).empty());
+}
+
+static void test_shuffle() {
+    std::mt19937 random(1);
+    std::vector<std::string> files;
+    for (int i = 0; i < 50; ++i) files.push_back("C:\\v\\clip" + std::to_string(i) + ".mp4");
+    std::vector<std::string> order;
+    update_shuffle(order, files, "C:\\v\\CLIP7.mp4", random);  // Windows ignores the case
+    CHECK(order[0] == files[7] && order != files);
+    auto sorted = [](std::vector<std::string> v) { std::sort(v.begin(), v.end()); return v; };
+    CHECK(sorted(order) == sorted(files));
+
+    // Every file exactly once, then the first one again; the way back is the same.
+    std::string at = files[7];
+    std::vector<std::string> seen;
+    for (int i = 0; i < 50; ++i) { seen.push_back(at); at = shuffled_neighbour(order, at, 1, true); }
+    CHECK(at == files[7] && seen == order);
+    CHECK(shuffled_neighbour(order, order[0], -1, false).empty() && shuffled_neighbour(order, order[49], 1, false).empty());
+    CHECK(shuffled_neighbour(order, order[5], -2, false) == order[3]);
+
+    // The folder is scanned again after every file: the order stays.
+    auto before = order;
+    update_shuffle(order, files, order[20], random);
+    CHECK(order == before);
+    // One file is gone and one is new. The new one is still ahead.
+    std::erase(files, before[10]);
+    files.push_back("C:\\v\\new.mp4");
+    update_shuffle(order, files, before[20], random);
+    const auto place = [&](const std::string& f) { return std::find(order.begin(), order.end(), f) - order.begin(); };
+    CHECK(sorted(order) == sorted(files) && place(files.back()) > place(before[20]));
+    std::erase(order, files.back());
+    std::erase(before, before[10]);
+    CHECK(order == before);
+    // The open file was deleted: its place is kept while it is open.
+    std::erase(files, before[20]);
+    update_shuffle(order, files, before[20], random);
+    CHECK(shuffled_neighbour(order, before[20], 1, false) == order[size_t(place(before[20])) + 1]);
+    // Another folder.
+    update_shuffle(order, {"C:\\w\\a.mp4", "C:\\w\\b.mp4"}, "C:\\w\\b.mp4", random);
+    CHECK((order == std::vector<std::string>{"C:\\w\\b.mp4", "C:\\w\\a.mp4"}));
+    update_shuffle(order, {}, "C:\\w\\b.mp4", random);
+    CHECK(order.size() == 1 && shuffled_neighbour(order, order[0], 1, true) == order[0]);
 }
 
 static void test_single_instance() {
@@ -137,6 +183,7 @@ int main() {
     test_settings();
     test_audio_graph();
     test_folder_list();
+    test_shuffle();
     test_single_instance();
     test_associations();
     std::error_code ec;

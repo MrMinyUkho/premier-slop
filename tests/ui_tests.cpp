@@ -17,6 +17,8 @@ struct Harness {
     PlayerUi ui;
     ViewerState state;
     bool has_file = true;
+    Repeat repeat = Repeat::Off;
+    bool shuffle = false;
 
     Harness() {
         ImGui::CreateContext();
@@ -35,7 +37,7 @@ struct Harness {
     UiActions frame() {
         ImGui::GetIO().DeltaTime = 1.f / 60;
         ImGui::NewFrame();
-        const UiActions a = ui.draw({state, 100.f, 1.0, false, has_file});
+        const UiActions a = ui.draw({state, 100.f, 1.0, false, has_file, repeat, shuffle});
         ImGui::Render();
         for (ImTextureData* t : ImGui::GetPlatformIO().Textures) {  // what a real backend does after upload
             if (t->Status == ImTextureStatus_WantDestroy) t->SetStatus(ImTextureStatus_Destroyed);
@@ -92,8 +94,16 @@ static void test_buttons() {
     CHECK(h.click(75, 690).toggle_pause);
     CHECK(h.click(119, 690).next);
     CHECK(h.click(1240, 690).fullscreen);
+    for (Repeat r : {Repeat::Off, Repeat::One, Repeat::Folder}) {
+        h.repeat = r;
+        const auto next = h.click(163, 690).repeat;
+        CHECK(next && *next == (r == Repeat::Off ? Repeat::One : r == Repeat::One ? Repeat::Folder : Repeat::Off));
+    }
+    CHECK(h.click(207, 690).shuffle == true);
+    h.shuffle = true;
+    CHECK(h.click(207, 690).shuffle == false);
     const UiActions a = h.click(640, 300);  // clicking the video does nothing
-    CHECK(!a.previous && !a.toggle_pause && !a.next && !a.fullscreen && !a.audio && !a.volume);
+    CHECK(!a.previous && !a.toggle_pause && !a.next && !a.fullscreen && !a.audio && !a.volume && !a.repeat && !a.shuffle);
 }
 
 static void test_track_menu() {

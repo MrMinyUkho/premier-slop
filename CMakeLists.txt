@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28)
-project(premier-slop VERSION 1.0.0 LANGUAGES C CXX)
+project(premier-slop VERSION 1.1.0 LANGUAGES C CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -56,7 +56,11 @@ add_library(ps_render STATIC
   src/render/export_renderer.cpp)
 target_link_libraries(ps_render PUBLIC ps_core ps_edit_model ffmpeg SDL3::SDL3-static opengl32)
 
+configure_file(src/app/app.rc.in app.rc @ONLY)
+set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/app.rc" PROPERTIES
+  OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/assets/premier-slop.ico")
 add_executable(premier-slop WIN32
+  "${CMAKE_CURRENT_BINARY_DIR}/app.rc"
   src/app/main.cpp
   src/app/app.cpp
   src/app/bench.cpp

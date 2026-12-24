@@ -41,8 +41,7 @@ std::string error_text(int code) {
 
 Viewer::~Viewer() { stop(); }
 
-bool Viewer::start(bool mix_audio, float volume, const MpvOptions& extra, std::string& error) {
-    mix_audio_ = mix_audio;
+bool Viewer::start(float volume, const MpvOptions& extra, std::string& error) {
     if (!mpv.load(error)) return false;
     log::perf("libmpv loaded");
     mpv_ = mpv.create();
@@ -95,7 +94,7 @@ bool Viewer::start(bool mix_audio, float volume, const MpvOptions& extra, std::s
     ok(mpv.observe_property(mpv_, 0, "pause", MPV_FORMAT_FLAG), "observe pause");
     ok(mpv.observe_property(mpv_, 0, "eof-reached", MPV_FORMAT_FLAG), "observe eof-reached");
     ok(mpv.observe_property(mpv_, 0, "hwdec-current", MPV_FORMAT_STRING), "observe hwdec-current");
-    // Runs after the file is opened and before tracks are selected: the audio graph is chosen here,
+    // Runs after the file is opened and before tracks are selected: the audio track is chosen here,
     // and the file waits here if the render context does not exist yet.
     ok(mpv.hook_add(mpv_, 0, "on_preloaded", 0), "hook on_preloaded");
     events_ = std::thread([this] { run_events(); });
@@ -178,6 +177,12 @@ void Viewer::seek_by(double s) { command({"seek", std::format("{:.6f}", s).c_str
 void Viewer::step_frame(int d) { command({d < 0 ? "frame-back-step" : "frame-step"}); }
 void Viewer::set_speed(double s) { set("speed", std::format("{}", s)); }
 void Viewer::set_volume(float v) { set("volume", std::format("{}", v)); }
+
+void Viewer::set_repeat(Repeat r) {
+    set("loop-file", r == Repeat::One ? "inf" : "no");
+    // Without the pause at the end, `paused` still tells whether the user wants playback to go on.
+    set("keep-open-pause", r == Repeat::Folder ? "no" : "yes");
+}
 
 // The track with the ready sum, if there is something else besides it.
 static const AudioTrackInfo* ready_mix(const std::vector<AudioTrackInfo>& tracks) {
@@ -271,6 +276,7 @@ void Viewer::handle(const mpv_event& e) {
                 std::lock_guard lock(m_);
                 state_.loading = false;
                 state_.loaded = true;
+                state_.eof = false;  // could still belong to the previous file
                 state_.has_video = has_video;
             }
             loaded_ = true;
@@ -319,15 +325,14 @@ std::vector<AudioTrackInfo> Viewer::read_audio_tracks() {
 
 void Viewer::on_preloaded() {
     auto tracks = read_audio_tracks();
-    std::vector<int64_t> ids;
-    for (const auto& t : tracks) ids.push_back(t.id);
+    // One track plays: the ready sum, or else the first one.
     const AudioTrackInfo* mix = ready_mix(tracks);
-    const std::string graph = mix_audio_ && !mix ? build_mix_graph(ids) : std::string{};
+    const int64_t id = mix ? mix->id : tracks.empty() ? 0 : tracks[0].id;
     // Always set both: the previous file could have left its own graph or track number.
-    ok(mpv.set_property_string(mpv_, "lavfi-complex", graph.c_str()), "lavfi-complex");
-    ok(mpv.set_property_string(mpv_, "aid", !graph.empty() ? "no" : mix ? std::to_string(mix->id).c_str() : "auto"), "aid");
+    ok(mpv.set_property_string(mpv_, "lavfi-complex", ""), "lavfi-complex");
+    ok(mpv.set_property_string(mpv_, "aid", id ? std::to_string(id).c_str() : "auto"), "aid");
     std::lock_guard lock(m_);
-    state_.audio_id = !graph.empty() || ids.empty() ? 0 : mix ? mix->id : ids[0];
+    state_.audio_id = id;
     state_.audio = std::move(tracks);
 }
 

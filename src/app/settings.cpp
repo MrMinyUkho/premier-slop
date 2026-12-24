@@ -43,13 +43,18 @@ void read(std::string_view json, std::string_view key, T& out, T lo, T hi) {
         if (r.ec == std::errc{} && r.ptr == v->data() + v->size() && n >= lo && n <= hi) out = n;
     }
 }
+constexpr const char* kRepeat[] = {"off", "one", "folder"};
 }  // namespace
 
 Settings Settings::parse(const std::string& json) {
     Settings s;
     read(json, "volume", s.volume, 0.f, 100.f);
     read(json, "single_instance", s.single_instance);
-    read(json, "mix_audio", s.mix_audio);
+    std::string repeat;
+    read(json, "repeat", repeat);
+    for (int i = 0; i < 3; ++i)
+        if (repeat == kRepeat[i]) s.repeat = Repeat(i);
+    read(json, "shuffle", s.shuffle);
     read(json, "window_w", s.window_w, 320, 16384);
     read(json, "window_h", s.window_h, 180, 16384);
     read(json, "maximized", s.maximized);
@@ -65,10 +70,10 @@ Settings Settings::parse(const std::string& json) {
 
 std::string Settings::to_json() const {
     return std::format(
-        "{{\n  \"volume\": {},\n  \"single_instance\": {},\n  \"mix_audio\": {},\n"
+        "{{\n  \"volume\": {},\n  \"single_instance\": {},\n  \"repeat\": \"{}\",\n  \"shuffle\": {},\n"
         "  \"window_w\": {},\n  \"window_h\": {},\n  \"maximized\": {},\n"
         "  \"audio_only\": {},\n  \"codec\": \"{}\",\n  \"renderer\": \"{}\",\n  \"quality\": {},\n  \"copy_video\": {},\n  \"audio_format\": \"{}\"\n}}\n",
-        volume, single_instance, mix_audio, window_w, window_h, maximized,
+        volume, single_instance, kRepeat[int(repeat)], shuffle, window_w, window_h, maximized,
         exporting.audio_only, exporting.codec, exporting.renderer, exporting.quality, exporting.copy_video, exporting.audio_format);
 }
 

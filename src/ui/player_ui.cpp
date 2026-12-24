@@ -21,6 +21,9 @@ constexpr const char* kPlay = "\uE768";
 constexpr const char* kPause = "\uE769";
 constexpr const char* kPrevious = "\uE892";
 constexpr const char* kNext = "\uE893";
+constexpr const char* kRepeatAll = "\uE8EE";
+constexpr const char* kRepeatOne = "\uE8ED";
+constexpr const char* kShuffle = "\uE8B1";
 constexpr const char* kVolume = "\uE767";
 constexpr const char* kFullscreen = "\uE740";
 constexpr const char* kWindowed = "\uE73F";
@@ -190,6 +193,23 @@ void PlayerUi::draw_panel(const UiInput& in, UiActions& out) {
     out.toggle_pause = button(playing ? kPause : kPlay, playing ? "||" : ">", "play", "Пауза (Пробел)");
     out.next = button(kNext, ">|", "next", "Следующий файл (PgDn)");
 
+    // Modes: dim while off, coloured while on.
+    auto mode = [&](bool on, const char* icon, const char* fallback, const char* id, const char* tip) {
+        ImGui::PushStyleColor(ImGuiCol_Text, on ? kAccent : IM_COL32(255, 255, 255, 120));
+        const bool pressed = ImGui::Button(std::format("{}##{}", icons_ ? icon : fallback, id).c_str(),
+                                           {36.f * scale_, 32.f * scale_});
+        ImGui::PopStyleColor();
+        ImGui::SetItemTooltip("%s", tip);
+        ImGui::SameLine();
+        return pressed;
+    };
+    const bool one = in.repeat == Repeat::One;
+    if (mode(in.repeat != Repeat::Off, one ? kRepeatOne : kRepeatAll, one ? "R1" : "R", "repeat",
+             one ? "Повтор: один файл (R)" : in.repeat == Repeat::Folder ? "Повтор: вся папка (R)" : "Повтор: выключен (R)"))
+        out.repeat = next_repeat(in.repeat);
+    if (mode(in.shuffle, kShuffle, "S", "shuffle", in.shuffle ? "Файлы вперемешку (S)" : "Файлы по порядку (S)"))
+        out.shuffle = !in.shuffle;
+
     const bool hours = in.state.duration >= 3600;
     ImGui::AlignTextToFramePadding();
     ImGui::Text("%s / %s", format_time(dragging_ ? drag_time_ : in.state.time, hours).c_str(),
@@ -207,11 +227,12 @@ void PlayerUi::draw_panel(const UiInput& in, UiActions& out) {
     auto text_button_width = [&](const std::string& s) {
         return ImGui::CalcTextSize(s.c_str()).x + style.FramePadding.x * 2 + style.ItemSpacing.x;
     };
-    const float slider = 110.f * scale_;
-    float right = text_button_width(speed) + 24.f * scale_ + style.ItemSpacing.x + slider + style.ItemSpacing.x +
-                  36.f * scale_;
+    float right = text_button_width(speed) + 24.f * scale_ + style.ItemSpacing.x * 2 + 36.f * scale_;
     if (!track.empty()) right += text_button_width(track);
     ImGui::SameLine();
+    // In a narrow window the volume slider gives up its place first.
+    const float slider = std::clamp(display.x - margin - ImGui::GetCursorPosX() - right, 30.f * scale_, 110.f * scale_);
+    right += slider;
     ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(), display.x - margin - right));
 
     if (!track.empty()) {

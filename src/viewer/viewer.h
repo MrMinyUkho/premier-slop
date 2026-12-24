@@ -8,6 +8,7 @@
 #include <thread>
 #include <vector>
 
+#include "app/settings.h"
 #include "app/util.h"
 #include "render/renderer.h"
 
@@ -49,7 +50,7 @@ public:
     // Any thread, no OpenGL needed. `extra` are mpv options from the command line, for experiments;
     // the name "renderer" selects gpu or gpu-next.
     using MpvOptions = std::vector<std::pair<std::string, std::string>>;
-    bool start(bool mix_audio, float volume, const MpvOptions& extra, std::string& error);
+    bool start(float volume, const MpvOptions& extra, std::string& error);
     bool init_render(std::string& error);       // main thread, OpenGL context is current
     void stop();                                // main thread, OpenGL context is current
 
@@ -60,6 +61,7 @@ public:
     void step_frame(int direction);
     void set_speed(double speed);
     void set_volume(float volume);
+    void set_repeat(Repeat repeat);             // Folder: the end does not pause, the caller opens the next file
     void set_audio(int64_t id);                 // 0: mix all tracks
 
     ViewerState state();
@@ -97,7 +99,6 @@ private:
     ViewerState state_;
     bool render_ready_ = false;
 
-    std::atomic<bool> mix_audio_{true};
     std::atomic<bool> dirty_{false}, important_{false};
 
     // Timers for AGENTS.md section 10.

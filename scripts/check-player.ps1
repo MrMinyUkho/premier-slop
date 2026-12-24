@@ -74,8 +74,24 @@ try {
     Check 'tracks switch while playing' ($bench.n -eq 4 -and $bench.timeouts -eq 0 -and $m -match 'Set property: aid=1 -> 1' -and $m -match 'Set property: aid=2 -> 1')
     Check 'no errors after switching' ((Read-Log) -notmatch ' (error|warn) ')
 
-    # The mix must contain all three tones; the recording is made by mpv instead of the sound card.
-    $wav = "$work\mix.wav"
+    # Repeat and shuffle. testdata\ ends with a broken file, repeating the folder has to step over it.
+    function Opened { @([regex]::Matches((Read-Log), 'open: .*\\(\S+?)[_.]') | ForEach-Object { $_.Groups[1].Value }) }
+    $p = Start-Player 'clip10_Привет, мир.mp4'
+    Key $p 0x52; Key $p 0x27; Key $p 0x27 1500
+    Check 'repeat one: plays on after the end' (@(Opened).Count -eq 0 -and (Read-Mpv) -match '(?s)video EOF reached.*playback restart complete @ 0\.0' -and (Read-Mpv) -notmatch ' pause=yes')
+    Key $p 0x52; Key $p 0x27; Key $p 0x27 2500
+    Check 'repeat folder: skips the broken file, then the first one' (((Opened) -join ' ') -eq 'clip11 clip1') ((Opened) -join ' ')
+    Key $p 0x53
+    foreach ($i in 1..9) { Key $p 0x22 400 }
+    $o = @(Opened)[1..10]
+    Check 'shuffle: every file once, then again from the start' ($o.Count -eq 10 -and $o[0] -eq $o[9] -and @($o | Sort-Object -Unique).Count -eq 9) ($o -join ' ')
+    Key $p 0x21 500; Check 'shuffle: PgUp goes back' (@(Opened)[-1] -eq $o[8])
+    [void](Stop-Player $p)
+    Check 'modes are saved' ((Get-Content "$work\settings.json" -Raw) -match '"repeat": "folder",\s+"shuffle": true')
+    Remove-Item "$work\settings.json"
+
+    # Only the first of the three tracks plays; the recording is made by mpv instead of the sound card.
+    $wav = "$work\sound.wav"
     $p = Start-Player 'clip1_multitrack.mp4' "--mpv ao=pcm --mpv ao-pcm-file=$wav"
     Start-Sleep 1; $ok = Stop-Player $p
     $b = [IO.File]::ReadAllBytes($wav); $fmt = [BitConverter]::ToInt16($b, 20); $bits = [BitConverter]::ToInt16($b, 34)
@@ -85,6 +101,6 @@ try {
         $x[$i] = if ($bits -eq 16) { [BitConverter]::ToInt16($b, $o) / 32768 } elseif ($bits -eq 32) { [BitConverter]::ToSingle($b, $o) } else { [BitConverter]::ToDouble($b, $o) }
         $peak = [Math]::Max($peak, [Math]::Abs($x[$i])) }
     $level = foreach ($f in 220, 440, 880, 660) { $re = $im = 0.0; for ($i = 0; $i -lt $n; $i++) { $a = 2 * [Math]::PI * $f * $i / 48000; $re += $x[$i] * [Math]::Cos($a); $im += $x[$i] * [Math]::Sin($a) }; 2 * [Math]::Sqrt($re * $re + $im * $im) / $n }
-    Check 'all three tracks are mixed' ($level[0] -gt 0.05 -and $level[1] -gt 0.05 -and $level[2] -gt 0.05 -and $level[3] -lt 0.01) ("220/440/880/660 Hz: {0:N3} {1:N3} {2:N3} {3:N3}, peak {4:N3}, {5} bit" -f ($level + $peak + $bits))
+    Check 'only the first track plays' ($level[0] -gt 0.05 -and $level[1] -lt 0.01 -and $level[2] -lt 0.01 -and $level[3] -lt 0.01) ("220/440/880/660 Hz: {0:N3} {1:N3} {2:N3} {3:N3}, peak {4:N3}, {5} bit" -f ($level + $peak + $bits))
 } finally { Get-Process premier-slop -ErrorAction SilentlyContinue | Where-Object { $_.Id -in $p.Id, $q.Id } | Stop-Process -Force; Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue }
 if ($script:failed) { "$($script:failed) check(s) FAILED"; exit 1 } else { 'player checks passed' }

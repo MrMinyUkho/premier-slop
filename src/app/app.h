@@ -1,5 +1,6 @@
 #pragma once
 #include <memory>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -40,6 +41,9 @@ private:
     bool init(std::string& error);
     void open(const std::string& path);
     bool open_neighbour(int step);
+    void repeat_folder();      // opens the next file at the end of this one
+    void set_repeat(Repeat repeat);
+    void set_shuffle(bool on);
     void show_open_dialog();
     void handle_event(const SDL_Event& e);
     void handle_key(const SDL_Event& e);
@@ -73,6 +77,10 @@ private:
     ViewerState state_;
     std::vector<std::string> files_;
     std::string current_;
+    std::vector<std::string> shuffled_;  // files_ in random order, only for shuffle
+    std::mt19937 random_{std::random_device{}()};
+    bool opened_by_repeat_ = false;      // such a file is skipped if it is broken
+    size_t broken_in_row_ = 0;
     int pending_step_ = 0;     // PgUp/PgDn pressed before the folder list was ready
     bool files_ready_ = false;
     double speed_ = 1.0;

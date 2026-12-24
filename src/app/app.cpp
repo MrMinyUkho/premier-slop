@@ -43,6 +43,10 @@ App::App(Options options, Settings settings, platform::WarmUp* warm_up)
     : options_(std::move(options)), settings_(settings), warm_up_(warm_up), viewer_(wake), folder_(wake),
       editor_(settings_, renderer_, wake) {
     settings_path_ = platform::data_dir() + "/settings.json";
+    if (options_.bench) {  // measurements need the plain order; settings are not saved after them
+        settings_.repeat = Repeat::Off;
+        settings_.shuffle = false;
+    }
 }
 
 App::~App() {
@@ -63,7 +67,8 @@ bool App::init(std::string& error) {
     // libmpv is loaded and starts opening the file while the window is being created.
     std::string mpv_error;
     std::future<bool> mpv_ready = std::async(std::launch::async, [&] {
-        if (!viewer_.start(settings_.mix_audio, settings_.volume, options_.mpv, mpv_error)) return false;
+        if (!viewer_.start(settings_.volume, options_.mpv, mpv_error)) return false;
+        if (settings_.repeat != Repeat::Off) viewer_.set_repeat(settings_.repeat);
         if (!options_.file.empty()) viewer_.open(options_.file);
         return true;
     });
@@ -149,6 +154,7 @@ int App::run() {
             if (const int step = std::exchange(pending_step_, 0)) open_neighbour(step);
         }
         const bool shown = frame();
+        repeat_folder();
         if (bench_ && !bench_->step(state_, shown)) running_ = false;
         if (options_.edit && !editor_.active() && frames_shown_ >= 1) {
             options_.edit = false;
@@ -245,7 +251,7 @@ bool App::frame() {
             ImGui_ImplSDL3_NewFrame();
             ImGui::NewFrame();
             const bool full = (SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN) != 0;
-            const UiActions a = ui_.draw({state_, settings_.volume, speed_, full, !current_.empty()});
+            const UiActions a = ui_.draw({state_, settings_.volume, speed_, full, !current_.empty(), settings_.repeat, settings_.shuffle});
             ImGui::Render();
             ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
             if (redraw_ > 0) --redraw_;
@@ -301,7 +307,9 @@ void App::open(const std::string& path) {
     pending_step_ = 0;
     speed_ = 1.0;
     log::info("open: {}", current_);
+    opened_by_repeat_ = false;
     viewer_.open(current_);
+    state_ = viewer_.state();  // the end or the error of the previous file must not be seen again
     folder_.request(current_);
     update_title();
     redraw_ = std::max(redraw_, 2);
@@ -315,14 +323,55 @@ bool App::open_neighbour(int step) {
         pending_step_ += step;
         return true;
     }
-    const std::string next = neighbour(files_, current_, step);
+    const bool wrap = settings_.repeat == Repeat::Folder;
+    std::string next;
+    if (settings_.shuffle) {
+        update_shuffle(shuffled_, files_, current_, random_);
+        next = shuffled_neighbour(shuffled_, current_, step, wrap);
+    } else {
+        next = neighbour(files_, current_, step, wrap);
+    }
+    if (wrap && state_.loaded && (next.empty() || next == current_)) {  // nothing else in the folder
+        viewer_.seek_to(0, true);
+        viewer_.set_paused(false);
+        state_.eof = false;
+        return true;
+    }
     if (next.empty()) {
-        ui_.toast(step > 0 ? "Это последний файл в папке" : "Это первый файл в папке");
+        if (settings_.shuffle) ui_.toast(step > 0 ? "Это последний файл в перемешанном списке" : "Это первый файл в перемешанном списке");
+        else ui_.toast(step > 0 ? "Это последний файл в папке" : "Это первый файл в папке");
         redraw_ = std::max(redraw_, 2);
         return false;
     }
     open(next);
     return true;
+}
+
+void App::repeat_folder() {
+    // While the user drags the slider to the end or edits, the file stays. pending_step_: already asked.
+    if (settings_.repeat != Repeat::Folder || editor_.active() || ui_.dragging() || pending_step_ != 0) return;
+    if (state_.loaded && state_.eof && !state_.paused) {
+        broken_in_row_ = 0;
+    } else if (opened_by_repeat_ && !state_.loaded && !state_.error.empty()) {
+        if (++broken_in_row_ >= files_.size()) {
+            opened_by_repeat_ = false;
+            return;
+        }
+    } else {
+        return;
+    }
+    if (open_neighbour(1)) opened_by_repeat_ = true;
+}
+
+void App::set_repeat(Repeat r) {
+    settings_.repeat = r;
+    viewer_.set_repeat(r);
+    ui_.toast(r == Repeat::One ? "Повтор файла" : r == Repeat::Folder ? "Повтор всей папки" : "Повтор выключен");
+}
+void App::set_shuffle(bool on) {
+    settings_.shuffle = on;
+    shuffled_.clear();  // every time a new order
+    ui_.toast(on ? "Файлы папки перемешаны" : "Файлы папки по порядку");
 }
 
 void App::show_open_dialog() {
@@ -386,6 +435,8 @@ void App::apply(const UiActions& a) {
     if (a.volume) set_volume(*a.volume);
     if (a.speed) set_speed(*a.speed);
     if (a.audio) viewer_.set_audio(*a.audio);
+    if (a.repeat) set_repeat(*a.repeat);
+    if (a.shuffle) set_shuffle(*a.shuffle);
 }
 
 void App::update_title() {
@@ -465,6 +516,8 @@ void App::handle_key(const SDL_Event& e) {
         case SDL_SCANCODE_UP: volume(5); break;
         case SDL_SCANCODE_DOWN: volume(-5); break;
         case SDL_SCANCODE_F: if (!e.key.repeat) toggle_fullscreen(); break;
+        case SDL_SCANCODE_R: if (!e.key.repeat) set_repeat(next_repeat(settings_.repeat)); break;
+        case SDL_SCANCODE_S: if (!e.key.repeat) set_shuffle(!settings_.shuffle); break;
         case SDL_SCANCODE_E: if (!e.key.repeat) enter_editor(); break;
         case SDL_SCANCODE_ESCAPE:
             if (SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN) toggle_fullscreen();
@@ -485,7 +538,7 @@ void App::save_shot() {
         ImGui_ImplSDL3_NewFrame();
         ImGui::NewFrame();
         if (editor_.active()) editor_.draw_ui();
-        else ui_.draw({state_, settings_.volume, speed_, false, !current_.empty()});
+        else ui_.draw({state_, settings_.volume, speed_, false, !current_.empty(), settings_.repeat, settings_.shuffle});
         ImGui::Render();
     }
     ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());

@@ -3,6 +3,8 @@
 
 namespace ps {
 
+enum class Repeat { Off, One, Folder };
+
 struct ExportSettings {
     bool audio_only = false;
     std::string codec = "h264";      // or "hevc", "av1"
@@ -16,7 +18,8 @@ struct ExportSettings {
 struct Settings {
     float volume = 100.f;       // 0..100
     bool single_instance = true;
-    bool mix_audio = true;      // play all audio tracks at once
+    Repeat repeat = Repeat::Off;  // "off", "one", "folder"
+    bool shuffle = false;       // files of the folder in random order
     int window_w = 1280;
     int window_h = 720;
     bool maximized = false;

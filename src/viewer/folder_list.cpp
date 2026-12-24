@@ -1,6 +1,7 @@
 #include "viewer/folder_list.h"
 
 #include <algorithm>
+#include <unordered_set>
 
 #include "app/media_types.h"
 #include "app/util.h"
@@ -11,7 +12,21 @@ namespace fs = std::filesystem;
 
 namespace {
 std::string file_name(const std::string& path) { return to_utf8(to_path(path).filename()); }
+
+std::string at(const std::vector<std::string>& list, ptrdiff_t i, bool wrap) {
+    const ptrdiff_t n = ptrdiff_t(list.size());
+    if (wrap && n) i = (i % n + n) % n;
+    return i >= 0 && i < n ? list[size_t(i)] : std::string{};
 }
+// The path can be written in another case than in the list.
+size_t find_file(const std::vector<std::string>& list, const std::string& path) {
+    if (const auto it = std::find(list.begin(), list.end(), path); it != list.end()) return size_t(it - list.begin());
+    const std::string name = file_name(path);
+    size_t i = 0;
+    while (i < list.size() && platform::compare_names(file_name(list[i]), name) != 0) ++i;
+    return i;
+}
+}  // namespace
 
 std::vector<std::string> scan_folder(const std::string& file) {
     std::vector<std::string> out;
@@ -28,14 +43,38 @@ std::vector<std::string> scan_folder(const std::string& file) {
     return out;
 }
 
-std::string neighbour(const std::vector<std::string>& sorted, const std::string& current, int step) {
+std::string neighbour(const std::vector<std::string>& sorted, const std::string& current, int step, bool wrap) {
     const std::string name = file_name(current);
     ptrdiff_t i = 0;
     const ptrdiff_t n = ptrdiff_t(sorted.size());
     while (i < n && platform::compare_names(file_name(sorted[size_t(i)]), name) < 0) ++i;
     const bool present = i < n && platform::compare_names(file_name(sorted[size_t(i)]), name) == 0;
-    const ptrdiff_t target = i + step - (!present && step > 0 ? 1 : 0);
-    return target >= 0 && target < n ? sorted[size_t(target)] : std::string{};
+    return at(sorted, i + step - (!present && step > 0 ? 1 : 0), wrap);
+}
+
+void update_shuffle(std::vector<std::string>& order, const std::vector<std::string>& files, const std::string& current,
+                    std::mt19937& random) {
+    const size_t in_files = find_file(files, current);
+    const std::string here = in_files < files.size() ? files[in_files] : current;
+    const std::unordered_set<std::string> exists(files.begin(), files.end());
+    std::erase_if(order, [&](const std::string& f) { return f != here && !exists.contains(f); });
+    if (std::find(order.begin(), order.end(), here) == order.end()) order.insert(order.begin(), here);
+
+    const std::unordered_set<std::string> known(order.begin(), order.end());
+    std::vector<std::string> added;
+    for (const auto& f : files) if (!known.contains(f)) added.push_back(f);
+    std::shuffle(added.begin(), added.end(), random);
+    if (order.size() == 1) {
+        order.insert(order.end(), added.begin(), added.end());
+        return;
+    }
+    const ptrdiff_t first = std::find(order.begin(), order.end(), here) - order.begin() + 1;
+    for (auto& f : added)
+        order.insert(order.begin() + std::uniform_int_distribution<ptrdiff_t>(first, ptrdiff_t(order.size()))(random), std::move(f));
+}
+
+std::string shuffled_neighbour(const std::vector<std::string>& order, const std::string& current, int step, bool wrap) {
+    return at(order, ptrdiff_t(find_file(order, current)) + step, wrap);
 }
 
 FolderScanner::FolderScanner(std::function<void()> on_ready)
