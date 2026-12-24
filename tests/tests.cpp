@@ -36,12 +36,11 @@ static void test_settings() {
     s.single_instance = false;
     s.window_w = 1600;
     s.maximized = true;
-    s.encoder = "h264_qsv";
-    s.quality = 2;
+    s.exporting = {true, "av1", "nvenc", 2, false, "mp3"};
     const Settings r = Settings::parse(s.to_json());
     CHECK(r.volume == 37.5f && !r.single_instance && r.mix_audio && r.window_w == 1600 && r.maximized);
-    CHECK(r.encoder == "h264_qsv" && r.quality == 2);
-    CHECK(Settings::parse("{\"encoder\": \"a b\", \"quality\": 9}").encoder == "auto");
+    CHECK(r.exporting == s.exporting);
+    CHECK(Settings::parse("{\"renderer\": \"a b\", \"quality\": 9}").exporting == ExportSettings{});
     const Settings bad = Settings::parse("{\"volume\": 9999, \"window_w\": \"x\", \"mix_audio\": maybe");
     CHECK(bad.volume == 100.f && bad.window_w == 1280 && bad.mix_audio);
     CHECK(Settings::parse("").window_h == 720);
@@ -57,6 +56,12 @@ static void test_audio_graph() {
     const std::string g = build_mix_graph({1, 2, 5});
     CHECK(g.starts_with("[aid1][aid2][aid5]amix=inputs=3:normalize=0"));
     CHECK(g.ends_with("[ao]"));
+    const auto labels = [](std::vector<std::string> names) {
+        for (size_t i = 0; i < names.size(); ++i) names[i] = track_label(i, names[i]);
+        return first_is_mix(names);
+    };
+    CHECK(labels({"Mix", "Application", "Other apps", "Microphone"}) && labels({"mix", "", ""}));
+    CHECK(!labels({"Mix", "Mic"}) && !labels({"Game", "Mix", "Mic"}) && !labels({"Mixer", "a", "b"}) && !labels({}));
 }
 
 static void test_folder_list() {

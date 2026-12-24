@@ -29,6 +29,12 @@ void read(std::string_view json, std::string_view key, bool& out) {
         else if (*v == "false") out = false;
     }
 }
+// Only plain identifiers, so escapes are not needed.
+void read(std::string_view json, std::string_view key, std::string& out) {
+    if (auto v = raw_value(json, key); v && v->size() > 2 && v->front() == '"' && v->back() == '"' &&
+        std::all_of(v->begin() + 1, v->end() - 1, [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; }))
+        out = v->substr(1, v->size() - 2);
+}
 template <class T>
 void read(std::string_view json, std::string_view key, T& out, T lo, T hi) {
     if (auto v = raw_value(json, key)) {
@@ -47,11 +53,13 @@ Settings Settings::parse(const std::string& json) {
     read(json, "window_w", s.window_w, 320, 16384);
     read(json, "window_h", s.window_h, 180, 16384);
     read(json, "maximized", s.maximized);
-    read(json, "quality", s.quality, 0, 2);
-    // Encoder names are plain identifiers, so escapes are not needed.
-    if (auto v = raw_value(json, "encoder"); v && v->size() > 2 && v->front() == '"' && v->back() == '"' &&
-        std::all_of(v->begin() + 1, v->end() - 1, [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; }))
-        s.encoder = v->substr(1, v->size() - 2);
+    ExportSettings& e = s.exporting;
+    read(json, "audio_only", e.audio_only);
+    read(json, "codec", e.codec);
+    read(json, "renderer", e.renderer);
+    read(json, "quality", e.quality, 0, 2);
+    read(json, "copy_video", e.copy_video);
+    read(json, "audio_format", e.audio_format);
     return s;
 }
 
@@ -59,8 +67,9 @@ std::string Settings::to_json() const {
     return std::format(
         "{{\n  \"volume\": {},\n  \"single_instance\": {},\n  \"mix_audio\": {},\n"
         "  \"window_w\": {},\n  \"window_h\": {},\n  \"maximized\": {},\n"
-        "  \"encoder\": \"{}\",\n  \"quality\": {}\n}}\n",
-        volume, single_instance, mix_audio, window_w, window_h, maximized, encoder, quality);
+        "  \"audio_only\": {},\n  \"codec\": \"{}\",\n  \"renderer\": \"{}\",\n  \"quality\": {},\n  \"copy_video\": {},\n  \"audio_format\": \"{}\"\n}}\n",
+        volume, single_instance, mix_audio, window_w, window_h, maximized,
+        exporting.audio_only, exporting.codec, exporting.renderer, exporting.quality, exporting.copy_video, exporting.audio_format);
 }
 
 Settings Settings::load(const std::string& path) {

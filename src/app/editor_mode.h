@@ -57,7 +57,8 @@ private:
     std::vector<std::future<void>> closing_;  // decoders are shut down outside of the main thread
 
     std::future<std::vector<std::string>> probing_;
-    std::vector<EncoderChoice> encoders_;
+    std::vector<std::string> encoders_;   // working ones, FFmpeg names
+    ExportChoices choices_;
     std::unique_ptr<Exporter> exporter_;
     ExportView export_view_;
 

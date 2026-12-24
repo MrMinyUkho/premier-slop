@@ -1,11 +1,12 @@
 #pragma once
+#include <memory>
 #include <string>
 #include <vector>
 
+#include "platform/platform.h"
 #include "render/picture.h"
 
 struct SDL_Window;
-struct SDL_GLContextState;
 struct AVFrame;
 
 namespace ps {
@@ -45,8 +46,7 @@ private:
     double picture_aspect_ = 1;
     bool has_picture_ = false;
 
-    SDL_Window* window_ = nullptr;
-    SDL_GLContextState* context_ = nullptr;
+    std::unique_ptr<platform::GlContext> context_;
     Target target_;
     unsigned texture_ = 0;
     bool has_video_ = false;

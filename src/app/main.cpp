@@ -1,6 +1,7 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 
+#include <memory>
 #include <string_view>
 
 #include "app/app.h"
@@ -50,12 +51,16 @@ int main(int argc, char** argv) {  // SDL converts arguments to UTF-8
             return 0;
         }
     }
+    // Loading the graphics driver is the longest part of the start, so it goes first. A process that only
+    // hands its file over does not get here: it would have to wait for the driver before it can exit.
+    std::unique_ptr<platform::WarmUp> warm_up;
+    if (!options.no_warm_up) warm_up = std::make_unique<platform::WarmUp>();
     log::init(platform::data_dir() + "/log.txt");
     log::perf("main started");
     log::info("premier-slop, file: {}", options.file);
     int code;
     {
-        App app(std::move(options), settings);
+        App app(std::move(options), settings, warm_up.get());
         code = app.run();
     }
     log::shutdown();

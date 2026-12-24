@@ -12,6 +12,12 @@ std::string build_mix_graph(const std::vector<int64_t>& ids) {
     return g;
 }
 
+bool first_is_mix(const std::vector<std::string>& labels) {
+    if (labels.size() < 3) return false;
+    for (const char* name : {"Mix", "mix", "MIX"}) if (labels[0] == track_label(0, name)) return true;
+    return false;
+}
+
 std::string track_label(size_t index, std::string name) {
     if (name == "SoundHandler" || name == "Core Media Audio") name.clear();
     const std::string number = std::format("Дорожка {}", index + 1);

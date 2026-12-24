@@ -9,10 +9,15 @@ GlApi gl;
 namespace {
 template <class F>
 bool load(F& f, const char* name) {
-    f = reinterpret_cast<F>(SDL_GL_GetProcAddress(name));
+    f = reinterpret_cast<F>(platform::GlContext::proc_address(name));
     return f != nullptr;
 }
 }  // namespace
+
+std::unique_ptr<platform::GlContext> create_gl_context(SDL_Window* window, std::string& error) {
+    void* native = SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr);
+    return platform::GlContext::create(native, error);
+}
 
 bool load_gl_window() {
     return load(gl.GenFramebuffers, "glGenFramebuffers") &&

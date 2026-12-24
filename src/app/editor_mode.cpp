@@ -3,6 +3,9 @@
 #include <SDL3/SDL_scancode.h>
 #include <imgui.h>
 
+#include <algorithm>
+#include <format>
+
 #include "app/log.h"
 #include "platform/platform.h"
 #include "render/export_renderer.h"
@@ -61,8 +64,13 @@ Renderer::Rect EditorMode::video_area(int w, int h) const {
 bool EditorMode::tick() {
     bool redraw = false;
     if (probing_.valid() && probing_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-        for (const auto& n : probing_.get())
-            if (const EncoderSpec* e = find_encoder(n)) encoders_.push_back({n, e->label});
+        encoders_ = probing_.get();
+        for (const ExportName& c : kCodecs) {
+            ExportChoices::Codec& codec = choices_.codecs.emplace_back(c.id, c.label);
+            for (const EncoderSpec& e : encoder_table())
+                if (codec.id == e.codec)
+                    codec.renderers.push_back({e.renderer, renderer_label(e), std::find(encoders_.begin(), encoders_.end(), e.name) != encoders_.end()});
+        }
         redraw = true;
     }
     if (exporter_) {
@@ -112,8 +120,8 @@ void EditorMode::draw_ui() {
     const auto& frame = editor_->frame();
     const EditorActions a = ui_.draw({editor_->project(), editor_->ready(), editor_->cursor(),
                                       editor_->playing(), editor_->can_undo(),
-                                      editor_->can_redo(), editor_->selected(), encoders_, settings_.encoder,
-                                      settings_.quality, export_view_, editor_->video().opened() ? editor_->video().info().audio_names : std::vector<std::string>{},
+                                      editor_->can_redo(), editor_->selected(), choices_, settings_.exporting,
+                                      export_view_, editor_->video().opened() ? editor_->video().info().audio_names : std::vector<std::string>{},
                                       [this](size_t t, int64_t from, int64_t to) { return editor_->peak(t, from, to); },
                                       {r.x, r.y, r.w, r.h}, frame ? frame->pts : 0, frame ? frame->end : 0});
     if (a.pause) editor_->pause();
@@ -135,8 +143,7 @@ void EditorMode::draw_ui() {
         editor_->drop_edge();
         log_edit("edge");
     }
-    if (a.encoder) settings_.encoder = *a.encoder;
-    if (a.quality) settings_.quality = *a.quality;
+    if (a.settings) settings_.exporting = *a.settings;
     if (a.start_export) start_export();
     if (a.cancel_export && exporter_) exporter_->cancel();
     if (a.show_file && exporter_) platform::show_in_folder(exporter_->output());
@@ -209,6 +216,7 @@ bool EditorMode::key(int code, bool shift, bool ctrl, bool repeat) {
             return true;
         case SDL_SCANCODE_M: if (!repeat && editor_->ready()) ui_.set_drawing(!ui_.drawing()); return true;
         case SDL_SCANCODE_ESCAPE:
+            if (ui_.close_panel()) return true;
             if (!ui_.drawing()) return false;
             ui_.set_drawing(false);
             return true;
@@ -231,13 +239,15 @@ void EditorMode::log_edit(const char* what) {
 
 void EditorMode::start_export() {
     if (!editor_ || !editor_->ready() || exporting()) return;
-    if (encoders_.empty()) {
+    const ExportSettings& s = settings_.exporting;
+    const bool audio_only = s.audio_only && !editor_->project().tracks.empty();
+    if (!audio_only && encoders_.empty()) {
         message_ = {"Энкодеры ещё проверяются, попробуйте через секунду", false};
         return;
     }
     editor_->pause();
     ExportJob job;
-    if (!editor_->project().masks.empty()) {
+    if (!audio_only && !editor_->project().masks.empty()) {
         std::string error;
         job.effects = make_export_renderer(error);
         if (!job.effects) {
@@ -247,13 +257,12 @@ void EditorMode::start_export() {
         }
     }
     job.project = editor_->project();
-    job.output = default_export_path(session_.path);
-    job.quality = Quality(settings_.quality);
-    // The chosen encoder first, the others as a fallback.
-    for (const auto& e : encoders_) {
-        if (e.name == settings_.encoder) job.encoders.insert(job.encoders.begin(), e.name);
-        else job.encoders.push_back(e.name);
-    }
+    if (audio_only) job.audio_only = s.audio_format == "mp3" ? "mp3" : "m4a";
+    job.output = default_export_path(session_.path, job.audio_only);
+    job.quality = Quality(s.quality);
+    job.copy_video = s.copy_video;
+    const bool known = std::any_of(std::begin(kCodecs), std::end(kCodecs), [&](const ExportName& c) { return s.codec == c.id; });
+    job.encoders = encoder_order(encoders_, known ? s.codec : kCodecs[0].id, s.renderer);
     log::info("export: {} -> {}", session_.path, job.output);
     export_view_ = {};
     export_view_.state = ExportView::State::Running;
@@ -266,7 +275,8 @@ void EditorMode::update_export() {
     v.progress = exporter_->progress();
     v.note = exporter_->note();
     const std::string name = exporter_->encoder();
-    if (const EncoderSpec* e = find_encoder(name)) v.encoder = e->label;
+    if (const EncoderSpec* e = find_encoder(name)) v.encoder = std::format("{}, {}", codec_label(*e), renderer_label(*e));
+    else if (name == kAudioOnly) v.encoder = "только звук";
     else if (name == kCopyVideo) v.encoder = "видео без перекодирования";
     switch (exporter_->state()) {
         case Exporter::State::Running: break;

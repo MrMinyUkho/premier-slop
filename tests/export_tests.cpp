@@ -232,6 +232,35 @@ static void test_copy(const std::string& encoder) {
     check_audio(p, x.output());
 }
 
+// Only the sound: the same mix with cuts and volumes, no video in the file.
+static void test_audio_only() {
+    for (const char* format : {"m4a", "mp3"})
+        for (const char* file : {"clip1_multitrack.mp4", "clip4_shifted_audio.mkv"}) {
+            Project p = three_cuts(file);
+            p.tracks[0].gain_db = -6;
+            p.tracks.back().mute = p.tracks.size() > 2;
+            ExportJob job{p, out_dir + "sound_" + file + "." + format};
+            job.audio_only = format;
+            const auto t0 = Clock::now();
+            Exporter x(std::move(job), [] {});
+            CHECK(run(x) == Exporter::State::Done && x.encoder() == kAudioOnly);
+            std::printf("  %s %s: %.0f ms %s\n", format, file, ms_since(t0), x.error().c_str());
+            if (x.state() != Exporter::State::Done) continue;
+            VideoDecoder d;
+            std::string e;
+            CHECK(d.open(x.output(), false, e) && d.info().width == 0 && d.info().audio_streams.size() == 1);
+            check_audio(p, x.output());
+        }
+    ExportJob silent{open_project(dir + "clip2_no_audio.mp4"), out_dir + "silent.mp3"};
+    silent.audio_only = "mp3";
+    Exporter x(std::move(silent), [] {});
+    CHECK(run(x) == Exporter::State::Failed && !x.error().empty() && !fs::exists(to_path(out_dir + "silent.mp3")));
+    CHECK(default_export_path("a/clip.mkv", "mp3") == "a/clip.mp3" || default_export_path("a/clip.mkv", "mp3") == "a\\clip.mp3");
+    CHECK(encoder_order({"libx264", "hevc_nvenc", "h264_nvenc", "libx265"}, "hevc", "cpu") == std::vector<std::string>({"libx265", "hevc_nvenc"}));
+    CHECK(encoder_order({"libx264", "h264_nvenc"}, "h264", "auto") == std::vector<std::string>({"h264_nvenc", "libx264"}));
+    CHECK(encoder_order({"libx264"}, "av1", "auto").empty());
+}
+
 static void test_behaviour(const std::string& encoder) {
     // Work on a copy, to be sure that the source is never touched.
     const std::string source = out_dir + "источник 🎬.mp4";
@@ -289,6 +318,7 @@ int main(int argc, char** argv) {
     if (what == "all" || what == "encoders") test_encoders(list);
     if (what == "all" || what == "sources") test_sources(list.front());
     if (what == "all" || what == "copy") test_copy(list.front());
+    if (what == "all" || what == "audio") test_audio_only();
     if (what == "all" || what == "behaviour") test_behaviour(list.front());
     const int rc = finish(("export_tests " + what).c_str());
     log::shutdown();

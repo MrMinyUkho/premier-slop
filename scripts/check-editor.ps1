@@ -41,6 +41,7 @@ try {
     [void](Wait-Log 'encoders checked' 15)
     Key 0x24 400                                                    # Home
     # On battery the screen may be updated less often, so shown frames are compared with updates.
+    # A screen faster than 60 Hz updates more often than there are frames: 10 s of the clip have 600.
     # Cuts: 5..10 s, 15..20 s and everything after 25 s. (Shift cannot be posted: SDL asks the real keyboard.)
     Key 0x27 400; Key 0x53; Check 'S splits at 5 s' ((Last-Edit).Value -match 'split: 2 pieces, 30000000 us, cursor 5000000')
     Key 0x27 400; Key 0x53; Key 0x2E                                # the piece after the split is selected
@@ -57,7 +58,7 @@ try {
     Key 0x27 400; Key 0x24 300; Key 0x27 400; Key 0xBC 400          # one frame before the first cut
     Key 0x20 0; $cpu = Cpu 6; [void](Wait-Log 'played, \d+' 8)
     $played = [regex]::Match((Read-Log), 'played, (\d+) frames shown, (\d+) late, clock: (\w+), (\d+) updates.*')
-    Check 'plays over the cut to the end' ($played.Success -and [int]$played.Groups[1].Value -ge 0.94 * [int]$played.Groups[4].Value -and [int]$played.Groups[4].Value -gt 400 -and [int]$played.Groups[2].Value -le 4) ("{0}; CPU {1:N0}% of one core" -f $played.Value, $cpu)
+    Check 'plays over the cut to the end' ($played.Success -and [int]$played.Groups[1].Value -ge 0.94 * [Math]::Min(600, [int]$played.Groups[4].Value) -and [int]$played.Groups[4].Value -gt 400 -and [int]$played.Groups[2].Value -le 4) ("{0}; CPU {1:N0}% of one core" -f $played.Value, $cpu)
     Start-Sleep -Seconds 3
     $cpu = [Math]::Min((Cpu 1), (Cpu 1)); Check 'idle while paused' ($cpu -lt 2) ('CPU {0:N1}%' -f $cpu)
 

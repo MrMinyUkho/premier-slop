@@ -11,21 +11,17 @@
 
 namespace ps {
 void* Renderer::proc_address(void*, const char* name) {
-    return reinterpret_cast<void*>(SDL_GL_GetProcAddress(name));
+    return platform::GlContext::proc_address(name);
 }
 
 bool Renderer::init(SDL_Window* window, std::string& error) {
-    window_ = window;
-    context_ = SDL_GL_CreateContext(window);
-    if (!context_) {
-        error = SDL_GetError();
-        return false;
-    }
+    context_ = create_gl_context(window, error);
+    if (!context_) return false;
     if (!load_gl_window()) {
         error = "OpenGL 3.3 functions are missing";
         return false;
     }
-    if (!SDL_GL_SetSwapInterval(1)) log::warn("vsync is not available: {}", SDL_GetError());
+    if (!context_->set_vsync(true)) log::warn("vsync is not available");
     log::info("OpenGL {} / {}", reinterpret_cast<const char*>(glGetString(GL_VERSION)),
               reinterpret_cast<const char*>(glGetString(GL_RENDERER)));
     return true;
@@ -40,8 +36,7 @@ void Renderer::shutdown() {
     }
     stage_.destroy();
     target_ = {};
-    SDL_GL_DestroyContext(context_);
-    context_ = nullptr;
+    context_.reset();
 }
 
 const Renderer::Target& Renderer::video_target(int w, int h) {
@@ -130,7 +125,7 @@ void Renderer::begin_editor_frame(int w, int h, const Rect& area, double viewer_
     glViewport(0, 0, w, h);
 }
 
-void Renderer::swap() { SDL_GL_SwapWindow(window_); }
+void Renderer::swap() { context_->swap(); }
 
 std::vector<unsigned char> Renderer::read_window(int w, int h) {
     const size_t stride = size_t(w) * 4;

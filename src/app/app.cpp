@@ -39,8 +39,8 @@ void App::post_open(const std::string& path) {
     if (!SDL_PushEvent(&e)) SDL_free(e.user.data1);
 }
 
-App::App(Options options, Settings settings)
-    : options_(std::move(options)), settings_(settings), viewer_(wake), folder_(wake),
+App::App(Options options, Settings settings, platform::WarmUp* warm_up)
+    : options_(std::move(options)), settings_(settings), warm_up_(warm_up), viewer_(wake), folder_(wake),
       editor_(settings_, renderer_, wake) {
     settings_path_ = platform::data_dir() + "/settings.json";
 }
@@ -60,7 +60,6 @@ App::~App() {
 }
 
 bool App::init(std::string& error) {
-    if (!options_.no_warm_up) warm_up_ = std::make_unique<platform::WarmUp>();
     // libmpv is loaded and starts opening the file while the window is being created.
     std::string mpv_error;
     std::future<bool> mpv_ready = std::async(std::launch::async, [&] {
@@ -79,11 +78,8 @@ bool App::init(std::string& error) {
         return false;
     }
     log::perf("SDL ready");
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
-    SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 0);
-    SDL_WindowFlags flags = SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+    // The window is shown before the graphics driver is ready. Windows paints it black until the first swap.
+    SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN | SDL_WINDOW_HIGH_PIXEL_DENSITY;
     if (settings_.maximized) flags |= SDL_WINDOW_MAXIMIZED;
     window_ = SDL_CreateWindow("premier-slop", settings_.window_w, settings_.window_h, flags);
     if (!window_) {
@@ -91,14 +87,18 @@ bool App::init(std::string& error) {
         return false;
     }
     SDL_SetWindowMinimumSize(window_, 480, 270);
-    log::perf("window created");
-    if (!renderer_.init(window_, error)) return false;
-    // Black window first: it appears at once and never flashes white.
-    SDL_GetWindowSizeInPixels(window_, &width_, &height_);
-    renderer_.begin_frame(width_, height_);
-    renderer_.swap();
     SDL_ShowWindow(window_);
     log::perf("window shown");
+    if (!renderer_.init(window_, error)) return false;
+    SDL_GetWindowSizeInPixels(window_, &width_, &height_);
+    log::perf("OpenGL ready");
+
+    // libmpv starts decoding when it gets the context, so this goes before the UI.
+    if (!mpv_ready.get()) {
+        error = mpv_error;
+        return false;
+    }
+    if (!viewer_.init_render(error)) return false;
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -106,16 +106,10 @@ bool App::init(std::string& error) {
     ui_.load_fonts();
     ui_.set_scale(SDL_GetWindowDisplayScale(window_));
     editor_.set_scale(SDL_GetWindowDisplayScale(window_));
-    ImGui_ImplSDL3_InitForOpenGL(window_, SDL_GL_GetCurrentContext());
+    ImGui_ImplSDL3_InitForOther(window_);
     ImGui_ImplOpenGL3_Init("#version 330 core");
     imgui_ready_ = true;
     log::perf("UI ready");
-
-    if (!mpv_ready.get()) {
-        error = mpv_error;
-        return false;
-    }
-    if (!viewer_.init_render(error)) return false;
     update_title();
     return true;
 }
@@ -260,7 +254,7 @@ bool App::frame() {
         renderer_.swap();
         if (new_frame) {
             viewer_.report_swap();
-            ++frames_shown_;
+            if (++frames_shown_ == 1 && warm_up_) warm_up_->first_frame_shown();
         }
     }
     in_frame_ = false;

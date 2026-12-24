@@ -2,13 +2,20 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "app/settings.h"
 #include "editor/project.h"
 
 namespace ps {
 
-struct EncoderChoice { std::string name, label; };
+// What the export panel offers. Renderers that do not work here are shown, but cannot be chosen.
+struct ExportChoices {
+    struct Renderer { std::string id, label; bool works = false; };
+    struct Codec { std::string id, label; std::vector<Renderer> renderers; };
+    std::vector<Codec> codecs;                   // empty while the encoders are being checked
+};
 
 struct ExportView {
     enum class State { None, Running, Done, Failed } state = State::None;
@@ -24,9 +31,8 @@ struct EditorView {
     int64_t cursor;          // source time
     bool playing, can_undo, can_redo;
     std::optional<size_t> selected;
-    const std::vector<EncoderChoice>& encoders;  // working ones; empty while they are being checked
-    std::string encoder;     // from the settings, "auto" or a name
-    int quality;             // 0 high, 1 medium, 2 small
+    const ExportChoices& choices;
+    const ExportSettings& settings;
     const ExportView& exporting;
     std::vector<std::string> track_names = {};
     // Highest sample of a track between two moments of the source, 0..1 or more.
@@ -50,8 +56,7 @@ struct EditorActions {
     bool pause = false;
     bool drop = false;                           // the edge was released
     bool start_export = false, cancel_export = false, show_file = false, close_export = false;
-    std::optional<std::string> encoder;
-    std::optional<int> quality;
+    std::optional<ExportSettings> settings;      // of the export, after a change
 };
 
 // Timeline and buttons under the video. The axis is source time: removed pieces stay visible
@@ -77,6 +82,8 @@ public:
     // Delete: the selected key of a mask or the whole mask, if that was clicked last.
     std::optional<std::vector<Mask>> delete_mask(const Project& p);
     EditorActions draw(const EditorView& in);
+    // Esc: true if the export panel was open.
+    bool close_panel() { return std::exchange(panel_open_, false); }
     bool dragging() const { return mode_ != Mode::None || lane_mode_ != Mode::None || row_mode_ != RowMode::None || video_mode_ != VideoMode::None; }
 
 private:
@@ -93,6 +100,8 @@ private:
     int64_t to_t(float x, int64_t duration) const;
     void draw_buttons(const EditorView& in, EditorActions& out);
     void draw_export(const EditorView& in, EditorActions& out);
+    void draw_export_panel(const EditorView& in, EditorActions& out);
+    bool panel_open_ = false;
 
     enum class Mode { None, Pressed, Scrub, Edge, Pan, Key };
     float scale_ = 1.f;

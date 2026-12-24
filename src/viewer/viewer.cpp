@@ -179,12 +179,19 @@ void Viewer::step_frame(int d) { command({d < 0 ? "frame-back-step" : "frame-ste
 void Viewer::set_speed(double s) { set("speed", std::format("{}", s)); }
 void Viewer::set_volume(float v) { set("volume", std::format("{}", v)); }
 
+static bool has_mix(const std::vector<AudioTrackInfo>& tracks) {
+    std::vector<std::string> labels;
+    for (const auto& t : tracks) labels.push_back(t.label);
+    return first_is_mix(labels);
+}
+
 void Viewer::set_audio(int64_t id) {
     std::vector<int64_t> ids;
     {
         std::lock_guard lock(m_);
         for (const auto& t : state_.audio) ids.push_back(t.id);
         if (ids.size() < 2) return;
+        if (has_mix(state_.audio)) ids.erase(ids.begin());
         state_.audio_id = id;
     }
     if (id == 0) {
@@ -307,10 +314,11 @@ void Viewer::on_preloaded() {
     auto tracks = read_audio_tracks();
     std::vector<int64_t> ids;
     for (const auto& t : tracks) ids.push_back(t.id);
-    const std::string graph = mix_audio_ ? build_mix_graph(ids) : std::string{};
+    const bool ready_mix = has_mix(tracks);
+    const std::string graph = mix_audio_ && !ready_mix ? build_mix_graph(ids) : std::string{};
     // Always set both: the previous file could have left its own graph or track number.
     ok(mpv.set_property_string(mpv_, "lavfi-complex", graph.c_str()), "lavfi-complex");
-    ok(mpv.set_property_string(mpv_, "aid", graph.empty() ? "auto" : "no"), "aid");
+    ok(mpv.set_property_string(mpv_, "aid", !graph.empty() ? "no" : ready_mix ? std::to_string(ids[0]).c_str() : "auto"), "aid");
     std::lock_guard lock(m_);
     state_.audio_id = graph.empty() && !ids.empty() ? ids[0] : 0;
     state_.audio = std::move(tracks);

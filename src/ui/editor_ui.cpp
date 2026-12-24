@@ -10,6 +10,8 @@ namespace ps {
 namespace {
 constexpr ImU32 kAccent = IM_COL32(90, 160, 255, 255);
 constexpr const char* kQuality[] = {"Высокое качество", "Среднее качество", "Маленький файл"};
+constexpr struct { const char *id, *label; } kAudioFormats[] = {{"m4a", "M4A (AAC)"}, {"mp3", "MP3"}};
+constexpr ImU32 kWorks = IM_COL32(95, 200, 120, 255), kMissing = IM_COL32(120, 120, 120, 255);
 }
 
 std::string format_time_ms(int64_t us) {
@@ -507,32 +509,153 @@ void EditorUi::draw_buttons(const EditorView& in, EditorActions& out) {
 
     const bool running = in.exporting.state == ExportView::State::Running;
     const ImGuiStyle& st = ImGui::GetStyle();
-    float right = st.ItemSpacing.x * 2;
-    for (const char* s : {"Настройки", "Экспорт", "Закрыть"}) right += ImGui::CalcTextSize(s).x + st.FramePadding.x * 2;
+    float right = st.ItemSpacing.x;
+    for (const char* s : {"Экспорт", "Закрыть"}) right += ImGui::CalcTextSize(s).x + st.FramePadding.x * 2;
     ImGui::SameLine();
     ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(), ImGui::GetWindowWidth() - 14.f * scale_ - right));
-    if (button("Настройки", "Качество и энкодер")) ImGui::OpenPopup("export settings");
     ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(50, 105, 190, 255));
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(65, 125, 215, 255));
-    out.start_export = button("Экспорт", "Сохранить рядом с исходным файлом (Ctrl+E)", !running && !in.encoders.empty());
+    if (button("Экспорт", "Выбрать формат и сохранить. Ctrl+E сохраняет сразу, с прошлым выбором", !running)) {
+        ImGui::OpenPopup("export panel");
+        panel_open_ = true;
+    }
     ImGui::PopStyleColor(2);
     out.exit = button("Закрыть", "Вернуться к просмотру (Esc)");
     ImGui::NewLine();
 
-    if (ImGui::BeginPopup("export settings")) {
-        for (int i = 0; i < 3; ++i)
-            if (ImGui::MenuItem(kQuality[i], nullptr, in.quality == i)) out.quality = i;
-        ImGui::Separator();
-        if (in.encoders.empty()) ImGui::TextDisabled("Проверяю энкодеры...");
-        else {
-            const std::string automatic = std::format("Авто ({})", in.encoders[0].label);
-            if (ImGui::MenuItem(automatic.c_str(), nullptr, in.encoder == "auto")) out.encoder = "auto";
-            for (const auto& e : in.encoders)
-                if (ImGui::MenuItem(e.label.c_str(), nullptr, in.encoder == e.name)) out.encoder = e.name;
-        }
-        ImGui::EndPopup();
-    }
     ImGui::PopStyleVar();
+    draw_export_panel(in, out);
+}
+
+void EditorUi::draw_export_panel(const EditorView& in, EditorActions& out) {
+    const ImVec2 display = ImGui::GetIO().DisplaySize;
+    const float pad = 14.f * scale_, label = 100.f * scale_;
+    ImGui::SetNextWindowPos({display.x - pad, display.y - 48.f * scale_}, ImGuiCond_Always, {1, 1});
+    ImGui::SetNextWindowSizeConstraints({0, 0}, {display.x - pad * 2, display.y - 56.f * scale_});
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(pad, pad));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.f * scale_, 6.f * scale_));
+    if (ImGui::BeginPopup("export panel")) {
+        const float width = std::min(400.f * scale_, display.x - pad * 4);
+        ExportSettings s = in.settings;
+        const bool has_sound = !in.project.tracks.empty();
+        const bool audio = s.audio_only && has_sound;
+
+        auto tab = [&](const char* text, bool on, bool enabled) {
+            ImGui::BeginDisabled(!enabled);
+            if (on) ImGui::PushStyleColor(ImGuiCol_Button, kAccent);
+            const bool pressed = ImGui::Button(text, {(width - ImGui::GetStyle().ItemSpacing.x) / 2, 0});
+            if (on) ImGui::PopStyleColor();
+            ImGui::EndDisabled();
+            return pressed;
+        };
+        if (tab("Видео", !audio, true)) s.audio_only = false;
+        ImGui::SameLine();
+        if (tab("Только звук", audio, has_sound)) s.audio_only = true;
+        ImGui::Spacing();
+
+        bool dimmed = false;
+        auto combo = [&](const char* name, const char* value) {
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted(name);
+            ImGui::SameLine(pad + label);
+            ImGui::SetNextItemWidth(width - label);
+            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetColorU32(dimmed ? ImGuiCol_TextDisabled : ImGuiCol_Text));
+            const bool open = ImGui::BeginCombo(std::format("##{}", name).c_str(), value);
+            ImGui::PopStyleColor();
+            return open;
+        };
+        bool chose = false;
+        // A line of a list with a mark and a remark on the right.
+        auto item = [&](const char* text, bool selected, bool works, const std::string& remark) {
+            const float dot = 4.f * scale_, h = ImGui::GetFontSize();
+            ImGui::BeginDisabled(!works);
+            const ImVec2 p = ImGui::GetCursorScreenPos();
+            ImGui::PushID(text);
+            const bool pressed = ImGui::Selectable("##item", selected);
+            ImGui::PopID();
+            ImGui::EndDisabled();
+            ImDrawList* d = ImGui::GetWindowDrawList();
+            const float right = p.x + ImGui::GetContentRegionAvail().x;
+            d->AddCircleFilled({p.x + dot * 1.5f, p.y + h / 2}, dot, works ? kWorks : kMissing);
+            d->AddText({p.x + dot * 4, p.y}, works ? ImGui::GetColorU32(ImGuiCol_Text) : kMissing, text);
+            d->AddText({right - ImGui::CalcTextSize(remark.c_str()).x, p.y}, kMissing, remark.c_str());
+            chose |= pressed;
+            return pressed;
+        };
+
+        bool can_start = true;
+        if (audio) {
+            const char* now = kAudioFormats[0].label;
+            for (const auto& f : kAudioFormats) if (s.audio_format == f.id) now = f.label;
+            if (combo("Формат", now)) {
+                for (const auto& f : kAudioFormats)
+                    if (ImGui::Selectable(f.label, now == f.label)) s.audio_format = f.id;
+                ImGui::EndCombo();
+            }
+            ImGui::TextDisabled("Нужен один голос? Включите у дорожки соло");
+        } else {
+            const bool whole = keeps_whole_video(in.project), copy = whole && s.copy_video;
+            const auto& codecs = in.choices.codecs;
+            can_start = !codecs.empty();
+            if (codecs.empty()) {
+                ImGui::TextDisabled("Проверяю, что умеет этот компьютер...");
+            } else {
+                size_t c = 0;
+                for (size_t i = 0; i < codecs.size(); ++i) if (codecs[i].id == s.codec) c = i;
+                // Without encoding these do not matter; choosing something here turns encoding on.
+                dimmed = copy;
+                if (combo("Кодек", codecs[c].label.c_str())) {
+                    for (size_t i = 0; i < codecs.size(); ++i) {
+                        std::string who;
+                        for (const auto& r : codecs[i].renderers) if (r.works) who += (who.empty() ? "" : ", ") + r.label;
+                        if (item(codecs[i].label.c_str(), i == c, !who.empty(), who.empty() ? "не поддерживается" : who)) s.codec = codecs[i].id;
+                    }
+                    ImGui::EndCombo();
+                }
+                const auto& renderers = codecs[c].renderers;
+                const ExportChoices::Renderer *first = nullptr, *chosen = nullptr;
+                for (const auto& r : renderers) {
+                    if (!r.works) continue;
+                    if (!first) first = &r;
+                    if (r.id == s.renderer) chosen = &r;
+                }
+                can_start = first != nullptr;
+                const std::string automatic = std::format("Авто ({})", first ? first->label : "нет");
+                if (combo("Рендерер", chosen ? chosen->label.c_str() : automatic.c_str())) {
+                    if (item(automatic.c_str(), !chosen, first != nullptr, "")) s.renderer = "auto";
+                    for (const auto& r : renderers)
+                        if (item(r.label.c_str(), &r == chosen, r.works, r.works ? "поддерживается" : "не поддерживается")) s.renderer = r.id;
+                    ImGui::EndCombo();
+                }
+                const int q = std::clamp(s.quality, 0, 2);
+                if (combo("Пресет", kQuality[q])) {
+                    for (int i = 0; i < 3; ++i) if (ImGui::Selectable(kQuality[i], i == q)) { s.quality = i; chose = true; }
+                    ImGui::EndCombo();
+                }
+                if (copy && chose) s.copy_video = false;
+            }
+            if (whole) {
+                ImGui::Checkbox("Не перекодировать видео", &s.copy_video);
+                ImGui::SetItemTooltip("Картинка не менялась, её можно скопировать без потерь.\nВыбор кодека, рендерера или пресета включает перекодирование");
+            }
+        }
+        ImGui::Spacing();
+        ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(50, 105, 190, 255));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(65, 125, 215, 255));
+        ImGui::BeginDisabled(!can_start);
+        if (ImGui::Button("Сохранить рядом с роликом", {width, 0})) {
+            out.start_export = true;
+            panel_open_ = false;
+        }
+        ImGui::EndDisabled();
+        ImGui::PopStyleColor(2);
+        if (s != in.settings) out.settings = s;
+        if (!panel_open_) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    } else {
+        panel_open_ = false;
+    }
+    ImGui::PopStyleVar(2);
 }
 
 void EditorUi::draw_export(const EditorView& in, EditorActions& out) {

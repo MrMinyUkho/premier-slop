@@ -24,13 +24,36 @@ int compare_names(const std::string& a, const std::string& b);
 void* load_library(const std::string& path, std::string& error);
 void* library_symbol(void* library, const char* name);
 
+// An OpenGL 3.3 core context on an existing window. SDL can only create a window and load the graphics
+// driver together; made separately, the window is on screen while the driver is still loading.
+class GlContext {
+public:
+    // Becomes current in the calling thread. The window must outlive the context.
+    static std::unique_ptr<GlContext> create(void* native_window, std::string& error);
+    ~GlContext();
+    static GlContext* current();  // of the calling thread
+    static void* proc_address(const char* name);
+    bool make_current();
+    void release();               // no context is current in this thread any more
+    bool set_vsync(bool on);
+    void swap();
+
+private:
+    GlContext() = default;
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
 // Opens the default audio device and a video decoding device in the background while the window is
 // being created, and holds them while the program runs. libmpv opens its own ones for every file,
 // one after another; with the drivers already awake this is several times faster.
+// The OpenGL driver is loaded here too: this is the longest part of the start.
+// Create it before anything else touches the graphics drivers.
 class WarmUp {
 public:
     WarmUp();
     ~WarmUp();
+    void first_frame_shown();  // the time for work that would only delay the first frame
 
 private:
     struct Impl;

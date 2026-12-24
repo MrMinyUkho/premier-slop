@@ -147,7 +147,7 @@ struct PacketWriter {
     }
 };
 
-// The mix of all tracks as an AAC stream. The same for copied and for encoded video.
+// The mix of all tracks as one stream: AAC, or MP3 for a file without video.
 class AudioPart {
 public:
     AudioPart(const Project& p, const std::atomic<bool>& cancel)
@@ -155,17 +155,23 @@ public:
         present_ = !p.tracks.empty() && store_.wait_opened();
         plan_ = build_mix_plan(p, present_ ? store_.streams() : std::vector<int>{});
     }
-    bool add_stream(Muxer& mux, std::string& error) {
+    bool present() const { return present_; }
+    int64_t length() const { return plan_.length; }
+    bool add_stream(Muxer& mux, std::string& error, AVCodecID id = AV_CODEC_ID_AAC, int64_t bit_rate = 192'000) {
         if (!present_) return true;
-        const AVCodec* aac = avcodec_find_encoder(AV_CODEC_ID_AAC);
-        enc_.reset(avcodec_alloc_context3(aac));
+        const AVCodec* codec = avcodec_find_encoder(id);
+        if (!codec) {
+            error = "нет кодека для звука";
+            return false;
+        }
+        enc_.reset(avcodec_alloc_context3(codec));
         enc_->sample_fmt = AV_SAMPLE_FMT_FLTP;
         enc_->sample_rate = kAudioRate;
         av_channel_layout_default(&enc_->ch_layout, 2);
-        enc_->bit_rate = 192'000;
+        enc_->bit_rate = bit_rate;
         enc_->time_base = {1, kAudioRate};
         if (mux.f->oformat->flags & AVFMT_GLOBALHEADER) enc_->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
-        if (const int rc = avcodec_open2(enc_.get(), aac, nullptr); rc < 0) {
+        if (const int rc = avcodec_open2(enc_.get(), codec, nullptr); rc < 0) {
             error = av_error(rc);
             return false;
         }
@@ -176,10 +182,12 @@ public:
     }
     // Writes everything before `end` (timeline samples).
     bool write_until(int64_t end, PacketWriter& out) {
-        std::vector<float> buffer(2048);
-        while (stream_ && mix_.position() < std::min(end, plan_.length)) {
+        if (!stream_) return true;
+        const int64_t block = enc_->frame_size > 0 ? enc_->frame_size : 1024;
+        std::vector<float> buffer(size_t(block) * 2);
+        while (mix_.position() < std::min(end, plan_.length)) {
             const int64_t at = mix_.position();
-            const int n = int(std::min<int64_t>(1024, plan_.length - at));
+            const int n = int(std::min(block, plan_.length - at));
             auto source = [&](int64_t t) { return us_to_samples(timeline_to_source(project_.segments, samples_to_us(t))); };
             store_.set_cursor(source(at));
             // The limiter reads ahead, so the data right behind this block is needed as well.
@@ -241,8 +249,9 @@ int open_output(Muxer& mux) {
 
 }  // namespace
 
-std::string default_export_path(const std::string& source) {
+std::string default_export_path(const std::string& source, const std::string& audio_only) {
     auto p = to_path(source);
+    if (!audio_only.empty()) return to_utf8(p.replace_extension("." + audio_only));
     p.replace_filename(p.stem().native() + to_path("_cut.mp4").native());
     return to_utf8(p);
 }
@@ -264,6 +273,16 @@ void Exporter::run() {
     Result r = Result::Failed;
     std::string error = "нет подходящего энкодера";
     bool encode = true;
+    if (!job_.audio_only.empty()) {
+        {
+            std::lock_guard l(m_);
+            encoder_ = kAudioOnly;
+        }
+        wake_();
+        r = audio_file(temp, error);
+        finish(r, error, temp, t0);
+        return;
+    }
     // Without the renderer the file would show what the user wanted to hide: stop instead.
     FrameEffects* const effects = job_.project.masks.empty() ? nullptr : job_.effects.get();
     if (!job_.project.masks.empty()) {
@@ -274,7 +293,7 @@ void Exporter::run() {
             return;
         }
     }
-    if (keeps_whole_video(job_.project)) {
+    if (job_.copy_video && keeps_whole_video(job_.project)) {
         {
             std::lock_guard l(m_);
             encoder_ = kCopyVideo;
@@ -297,7 +316,7 @@ void Exporter::run() {
         if (r != Result::EncoderFailed) break;
         log::error("export: {} failed: {}", spec->name, error);
         std::lock_guard l(m_);
-        note_ = std::format("{} не справился ({}), экспорт начат заново", spec->label, error);
+        note_ = std::format("{} не справился ({}), экспорт начат заново", renderer_label(*spec), error);
     }
     if (effects) effects->end();
     finish(r, error, temp, t0);
@@ -372,6 +391,7 @@ Exporter::Result Exporter::attempt(const EncoderSpec& spec, const std::string& t
     if (!venc) return Result::EncoderFailed;
     AVStream* vs = avformat_new_stream(mux.f, nullptr);
     avcodec_parameters_from_context(vs->codecpar, venc.get());
+    if (venc->codec_id == AV_CODEC_ID_HEVC) vs->codecpar->codec_tag = MKTAG('h', 'v', 'c', '1');  // hev1 does not play everywhere
     vs->time_base = tb;
     vs->avg_frame_rate = fps;
     vs->sample_aspect_ratio = venc->sample_aspect_ratio;
@@ -393,7 +413,8 @@ Exporter::Result Exporter::attempt(const EncoderSpec& spec, const std::string& t
     AVPacket* pkt = out.pkt.get();
     // Quick Sync derives DTS from the nominal frame rate, which breaks with a variable one. Frames
     // are sent in display order, so the time of the frame sent N frames earlier is a valid DTS.
-    const bool own_dts = std::string_view(spec.name) == "h264_qsv";
+    const bool own_dts = std::string_view(spec.renderer) == "qsv";
+    const int reorder = venc->max_b_frames;
     std::deque<int64_t> sent;
     int64_t first_dts = 0, packets = 0;
     auto encode = [&](const AVFrame* f) {
@@ -403,8 +424,8 @@ Exporter::Result Exporter::attempt(const EncoderSpec& spec, const std::string& t
             if (r == AVERROR(EAGAIN) || r == AVERROR_EOF) return true;
             if (r < 0) break;
             if (!pkt->duration) pkt->duration = per_frame;
-            if (own_dts && packets < kQsvBFrames) {
-                if (!packets) first_dts = sent.front() - kQsvBFrames * per_frame;
+            if (own_dts && packets < reorder) {
+                if (!packets) first_dts = sent.front() - reorder * per_frame;
                 pkt->dts = first_dts + packets * per_frame;
             } else if (own_dts) {
                 pkt->dts = sent.front();
@@ -422,7 +443,7 @@ Exporter::Result Exporter::attempt(const EncoderSpec& spec, const std::string& t
         return cancel_ ? Result::Cancelled : out.write_failed ? Result::Failed : r;
     };
 
-    Av<SwsContext> sws;
+    Av<SwsContext> sws, to_planar;
     int64_t last = -1;
     int64_t frames = 0, masked = 0;
     // The GPU draws masks while the next frames are prepared; the order of frames stays the same.
@@ -436,6 +457,20 @@ Exporter::Result Exporter::attempt(const EncoderSpec& spec, const std::string& t
         if (n.slot && !job_.effects->finish(*n.slot, *f)) {
             error = kMaskError;
             return Result::Failed;
+        }
+        Av<AVFrame> planar;
+        if (spec.format != AV_PIX_FMT_NV12) {  // the same samples in another order
+            planar.reset(av_frame_alloc());
+            planar->format = spec.format;
+            planar->width = w;
+            planar->height = h;
+            if (!to_planar) to_planar.reset(sws_getContext(w, h, AV_PIX_FMT_NV12, w, h, spec.format, SWS_POINT, nullptr, nullptr, nullptr));
+            if (av_frame_get_buffer(planar.get(), 0) < 0 || av_frame_copy_props(planar.get(), f) < 0 || !to_planar ||
+                sws_scale(to_planar.get(), f->data, f->linesize, 0, h, planar->data, planar->linesize) < 0) {
+                error = "мало памяти";
+                return Result::Failed;
+            }
+            f = planar.get();
         }
         f->pts = n.pts;
         if (own_dts) sent.push_back(n.pts);
@@ -501,6 +536,36 @@ Exporter::Result Exporter::attempt(const EncoderSpec& spec, const std::string& t
     if (rc < 0) { error = "ошибка записи: " + av_error(rc); return Result::Failed; }
     log::info("export: {} frames, {} with masks, {:.3f} s", frames, masked, double(length) / 1e6);
     progress_ = 1;
+    return Result::Ok;
+}
+
+Exporter::Result Exporter::audio_file(const std::string& temp, std::string& error) {
+    const bool mp3 = job_.audio_only == "mp3";
+    AudioPart audio(job_.project, cancel_);
+    if (!audio.present() || !audio.length()) {
+        error = "в файле нет звука";
+        return Result::Failed;
+    }
+    Muxer mux;
+    int rc = avformat_alloc_output_context2(&mux.f, nullptr, mp3 ? "mp3" : "ipod", ("file:" + temp).c_str());
+    if (rc < 0) { error = av_error(rc); return Result::Failed; }
+    if (!audio.add_stream(mux, error, mp3 ? AV_CODEC_ID_MP3 : AV_CODEC_ID_AAC, 256'000)) return Result::Failed;
+    if ((rc = open_output(mux)) < 0) { error = "нет доступа на запись: " + av_error(rc); return Result::Failed; }
+    PacketWriter out{mux};
+    for (int64_t at = 0; at < audio.length();) {
+        at = std::min(audio.length(), at + kAudioRate);
+        if (cancel_ || !audio.write_until(at, out)) {
+            error = out.error;
+            return cancel_ ? Result::Cancelled : Result::Failed;
+        }
+        progress_ = double(at) / double(audio.length());
+        wake_();
+    }
+    if (!audio.finish(out)) { error = out.error; return cancel_ ? Result::Cancelled : Result::Failed; }
+    rc = av_write_trailer(mux.f);
+    if (rc >= 0) rc = avio_closep(&mux.f->pb);
+    if (rc < 0) { error = "ошибка записи: " + av_error(rc); return Result::Failed; }
+    log::info("export: sound only, {:.3f} s", double(audio.length()) / kAudioRate);
     return Result::Ok;
 }
 

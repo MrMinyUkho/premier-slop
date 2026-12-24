@@ -142,12 +142,76 @@ using Microsoft::WRL::ComPtr;
 
 struct WarmUp::Impl {
     HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    std::thread audio, video;
+    HANDLE shown = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    std::thread audio, video, opengl;
 };
+
+namespace {
+bool nvidia_shows_desktop() {
+    DISPLAY_DEVICEW d{};
+    d.cb = sizeof d;
+    for (DWORD i = 0; EnumDisplayDevicesW(nullptr, i, &d, 0); ++i)
+        if (d.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) return wcsstr(d.DeviceID, L"VEN_10DE") != nullptr;
+    return false;
+}
+
+// libmpv decodes with NVDEC there. cuInit works once per process and takes about 75 ms.
+void wake_cuda() {
+    const HMODULE cuda = LoadLibraryExW(L"nvcuda.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (const auto init = cuda ? reinterpret_cast<int(__stdcall*)(unsigned)>(GetProcAddress(cuda, "cuInit")) : nullptr) init(0);
+    LoadLibraryExW(L"nvcuvid.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+}
+
+struct Wgl {
+    const HMODULE dll = LoadLibraryExW(L"opengl32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    template <class F> F get(const char* name) const { return dll ? reinterpret_cast<F>(GetProcAddress(dll, name)) : nullptr; }
+    HGLRC(WINAPI* create)(HDC) = get<HGLRC(WINAPI*)(HDC)>("wglCreateContext");
+    BOOL(WINAPI* make_current)(HDC, HGLRC) = get<BOOL(WINAPI*)(HDC, HGLRC)>("wglMakeCurrent");
+    BOOL(WINAPI* destroy)(HGLRC) = get<BOOL(WINAPI*)(HGLRC)>("wglDeleteContext");
+    PROC(WINAPI* proc)(LPCSTR) = get<PROC(WINAPI*)(LPCSTR)>("wglGetProcAddress");
+    bool ok() const { return create && make_current && destroy && proc; }
+};
+const Wgl& wgl() {
+    static const Wgl api;
+    return api;
+}
+
+// The first call in a process loads the driver.
+bool set_pixel_format(HDC dc) {
+    PIXELFORMATDESCRIPTOR want{};
+    want.nSize = sizeof want;
+    want.nVersion = 1;
+    want.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+    want.cColorBits = 24;
+    const int format = ChoosePixelFormat(dc, &want);
+    return format && SetPixelFormat(dc, format, &want);
+}
+
+// The first context is much slower than the next ones, so it is made here as well.
+void wake_opengl() {
+    if (!wgl().ok()) return;
+    const HWND window = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 8, 8, nullptr, nullptr, nullptr, nullptr);
+    if (!window) return;
+    const HDC dc = GetDC(window);
+    if (set_pixel_format(dc))
+        if (const HGLRC context = wgl().create(dc)) {
+            wgl().make_current(dc, context);
+            wgl().make_current(nullptr, nullptr);
+            wgl().destroy(context);
+        }
+    ReleaseDC(window, dc);
+    DestroyWindow(window);
+}
+}  // namespace
 
 // Every failure here is harmless: libmpv reports real problems when it opens the devices itself.
 WarmUp::WarmUp() : impl_(std::make_unique<Impl>()) {
+    // The OpenGL and D3D11 parts of the NVIDIA driver both ask for a system folder while they load. The first
+    // such question in a process takes a lock, and together with the lock of the DLL loader this hangs the
+    // process for good (driver 616.92). After one question from here the lock is not needed any more.
+    known_folder(FOLDERID_LocalAppData);
     HANDLE done = impl_->done;
+    impl_->opengl = std::thread(wake_opengl);
     impl_->audio = std::thread([done] {
         if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return;
         {
@@ -166,7 +230,13 @@ WarmUp::WarmUp() : impl_(std::make_unique<Impl>()) {
         }
         CoUninitialize();
     });
-    impl_->video = std::thread([done] {
+    impl_->video = std::thread([done, shown = impl_->shown] {
+        if (nvidia_shows_desktop()) {
+            wake_cuda();
+            // Only the editor needs D3D11 then, and loading it now would slow OpenGL down.
+            const HANDLE any[] = {done, shown};
+            if (WaitForMultipleObjects(2, any, FALSE, INFINITE) == WAIT_OBJECT_0) return;
+        }
         // Loaded by hand: d3d11.dll must not become a start-up dependency of the program.
         HMODULE dll = LoadLibraryExW(L"d3d11.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         const auto create = dll ? reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(dll, "D3D11CreateDevice")) : nullptr;
@@ -181,8 +251,82 @@ WarmUp::~WarmUp() {
     SetEvent(impl_->done);
     impl_->audio.join();
     impl_->video.join();
+    impl_->opengl.join();
     CloseHandle(impl_->done);
+    CloseHandle(impl_->shown);
 }
+void WarmUp::first_frame_shown() { SetEvent(impl_->shown); }
+
+// ---------------------------------------------------------------- OpenGL context
+
+struct GlContext::Impl {
+    HWND window = nullptr;
+    HDC dc = nullptr;
+    HGLRC context = nullptr;
+};
+namespace {
+thread_local GlContext* current_context = nullptr;
+}
+
+std::unique_ptr<GlContext> GlContext::create(void* native_window, std::string& error) {
+    if (!wgl().ok()) {
+        error = "opengl32.dll";
+        return nullptr;
+    }
+    std::unique_ptr<GlContext> c(new GlContext);
+    c->impl_ = std::make_unique<Impl>();
+    Impl& i = *c->impl_;
+    i.window = static_cast<HWND>(native_window);
+    i.dc = GetDC(i.window);
+    const auto fail = [&](const char* what) {
+        error = std::format("{}: {}", what, system_message(GetLastError()));
+        return nullptr;
+    };
+    if (!i.dc || !set_pixel_format(i.dc)) return fail("pixel format");
+    // A 3.3 context can only be asked for with another context being current.
+    const HGLRC old = wgl().create(i.dc);
+    if (!old) return fail("wglCreateContext");
+    using CreateAttribs = HGLRC(WINAPI*)(HDC, HGLRC, const int*);
+    CreateAttribs create = nullptr;
+    if (wgl().make_current(i.dc, old)) create = reinterpret_cast<CreateAttribs>(wgl().proc("wglCreateContextAttribsARB"));
+    // WGL_CONTEXT_MAJOR_VERSION, MINOR_VERSION, PROFILE_MASK = CORE
+    const int want[] = {0x2091, 3, 0x2092, 3, 0x9126, 1, 0};
+    if (create) i.context = create(i.dc, nullptr, want);
+    const DWORD code = GetLastError();
+    wgl().make_current(nullptr, nullptr);
+    wgl().destroy(old);
+    current_context = nullptr;
+    SetLastError(code);
+    if (!i.context) return fail("OpenGL 3.3");
+    if (!c->make_current()) return fail("wglMakeCurrent");
+    return c;
+}
+GlContext::~GlContext() {
+    if (!impl_) return;
+    if (current_context == this) release();
+    if (impl_->context) wgl().destroy(impl_->context);
+    if (impl_->dc) ReleaseDC(impl_->window, impl_->dc);
+}
+GlContext* GlContext::current() { return current_context; }
+void* GlContext::proc_address(const char* name) {
+    // Functions of OpenGL 1.1 are only in the DLL; some drivers return small numbers for them instead of null.
+    if (const auto p = reinterpret_cast<intptr_t>(wgl().proc(name)); p > 3 || p < -1) return reinterpret_cast<void*>(p);
+    return reinterpret_cast<void*>(GetProcAddress(wgl().dll, name));
+}
+bool GlContext::make_current() {
+    if (!wgl().make_current(impl_->dc, impl_->context)) return false;
+    current_context = this;
+    return true;
+}
+void GlContext::release() {
+    wgl().make_current(nullptr, nullptr);
+    current_context = nullptr;
+}
+bool GlContext::set_vsync(bool on) {
+    const auto set = reinterpret_cast<BOOL(WINAPI*)(int)>(wgl().proc("wglSwapIntervalEXT"));
+    return set && set(on ? 1 : 0);
+}
+void GlContext::swap() { SwapBuffers(impl_->dc); }
 
 // ---------------------------------------------------------------- single instance
 

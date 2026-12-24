@@ -28,7 +28,7 @@ struct Options {
 
 class App {
 public:
-    App(Options options, Settings settings);
+    App(Options options, Settings settings, platform::WarmUp* warm_up);  // warm_up may be null
     ~App();
     int run();
     // Must run before anything can call post_open().
@@ -62,7 +62,7 @@ private:
     Settings settings_;
     std::string settings_path_;
     SDL_Window* window_ = nullptr;
-    std::unique_ptr<platform::WarmUp> warm_up_;
+    platform::WarmUp* warm_up_;
     Renderer renderer_;
     PlayerUi ui_;
     Viewer viewer_;

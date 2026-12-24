@@ -128,7 +128,9 @@ struct EditorHarness {
     Harness base;  // ImGui context, fonts, style
     EditorUi ui;
     Project p;
-    std::vector<EncoderChoice> encoders = {{"h264_qsv", "Intel"}, {"libx264", "Процессор"}};
+    ExportChoices choices{{{"h264", "H.264", {{"nvenc", "NVIDIA", false}, {"qsv", "Intel", true}, {"cpu", "Процессор", true}}},
+                           {"hevc", "HEVC", {{"nvenc", "NVIDIA", false}, {"qsv", "Intel", false}, {"cpu", "Процессор", false}}}}};
+    ExportSettings settings;
     ExportView exporting;
     std::optional<size_t> selected;
     int64_t cursor = 0, frame_pts = 0;
@@ -143,7 +145,7 @@ struct EditorHarness {
     EditorActions frame() {
         ImGui::GetIO().DeltaTime = 1.f / 60;
         ImGui::NewFrame();
-        const EditorActions a = ui.draw({p, true, cursor, false, true, false, selected, encoders, "auto", 0, exporting, {}, {}, picture, frame_pts, frame_pts + 16'667});
+        const EditorActions a = ui.draw({p, true, cursor, false, true, false, selected, choices, settings, exporting, {}, {}, picture, frame_pts, frame_pts + 16'667});
         ImGui::Render();
         for (ImTextureData* t : ImGui::GetPlatformIO().Textures) {
             if (t->Status == ImTextureStatus_WantDestroy) t->SetStatus(ImTextureStatus_Destroyed);
@@ -240,7 +242,7 @@ static void test_editor_buttons() {
         }
     };
     sweep();
-    CHECK(play && split && remove && undo && !redo && exit && start);
+    CHECK(play && split && remove && undo && !redo && exit && !start);  // the export button opens a panel
     h.p.segments = {{0, 100'000'000}};
     h.exporting.state = ExportView::State::Running;
     sweep();
@@ -261,6 +263,71 @@ static void test_editor_buttons() {
         CHECK((show > 0) == (state == ExportView::State::Done));
         CHECK((close > 0) == (state != ExportView::State::Running));
     }
+}
+
+// The export panel: drop-down lists, encoders that do not work, sound only.
+static void test_export_panel() {
+    EditorHarness h;
+    h.p.tracks = {{1}};
+    h.p.segments = {{0, 100'000'000}};
+    auto click = [&](float px, float py) {
+        h.move(px, py);
+        h.frame();
+        h.button(true);
+        const EditorActions a = h.button(false);
+        if (a.settings) h.settings = *a.settings;
+        h.frame();
+        return a;
+    };
+    auto popups = [] { return ImGui::GetCurrentContext()->OpenPopupStack.Size; };
+    auto open = [&] {
+        for (float px = 1000; px < 1260 && !popups(); px += 20) click(px, 720 - 138 - 46 + 8 + 80 + 46 + 6 + 16);
+        h.frame();
+        h.frame();
+        CHECK(popups() == 1);
+    };
+    // Every place of the top popup, from the top to the bottom, until something happens.
+    auto rect = [] { return ImGui::GetCurrentContext()->OpenPopupStack.back().Window->Rect(); };
+    auto choose = [&](int list, int line) {  // opens a list of the panel and clicks one of its lines
+        const ImRect r = rect();
+        const float row = ImGui::GetFontSize() + 12 + ImGui::GetStyle().ItemSpacing.y;
+        click(r.Max.x - 60, r.Min.y + 14 + row * (1.5f + float(list)) + 4);
+        h.frame();
+        CHECK(popups() == 2);
+        if (popups() != 2) return;
+        const ImRect l = rect();
+        const ImVec2 pad = ImGui::GetCurrentContext()->OpenPopupStack.back().Window->WindowPadding;
+        const float step = ImGui::GetFontSize() + ImGui::GetStyle().ItemSpacing.y;
+        click(l.GetCenter().x, l.Min.y + pad.y + step * (float(line) + 0.4f));
+    };
+    open();
+    choose(0, 1);  // HEVC works nowhere here
+    CHECK(h.settings.codec == "h264");
+    ImGui::ClosePopupToLevel(1, false);
+    h.frame();
+    choose(1, 1);  // NVIDIA does not work
+    CHECK(h.settings.renderer == "auto" && h.settings.copy_video);
+    ImGui::ClosePopupToLevel(1, false);
+    h.frame();
+    choose(1, 3);
+    CHECK(h.settings.renderer == "cpu" && !h.settings.copy_video);  // a choice means encoding
+    choose(2, 2);
+    CHECK(h.settings.quality == 2);
+    const ImRect r = rect();
+    click(r.Max.x - 60, r.Min.y + 26);
+    CHECK(h.settings.audio_only);
+    h.frame();
+    choose(0, 1);
+    CHECK(h.settings.audio_format == "mp3");
+    const ImRect s = rect();
+    const EditorActions a = click(s.GetCenter().x, s.Max.y - 26);
+    CHECK(a.start_export);
+    h.frame();
+    CHECK(popups() == 0);
+    open();
+    CHECK(h.ui.close_panel() && !h.ui.close_panel());
+    h.frame();
+    CHECK(popups() == 0);
 }
 
 // ---------------------------------------------------------------- audio lanes
@@ -570,6 +637,7 @@ int main() {
     test_timeline_mouse();
     test_timeline_zoom();
     test_editor_buttons();
+    test_export_panel();
     test_time_format();
     test_levels();
     test_lane_keys();
