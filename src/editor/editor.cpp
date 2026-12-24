@@ -5,7 +5,6 @@
 
 #include "app/log.h"
 #include "platform/platform.h"
-#include "viewer/audio_graph.h"
 
 namespace ps {
 namespace {
@@ -37,7 +36,8 @@ void Editor::open_project() {
         p.duration = info.duration;
         p.segments = {{0, info.duration}};
         for (int s : info.audio_streams) p.tracks.push_back({s});
-        if (first_is_mix(info.audio_names)) p.tracks[0].mute = true;  // the other tracks are the same sound
+        // The other tracks are the same sound.
+        if (info.mix_track >= 0 && p.tracks.size() > 1) p.tracks[size_t(info.mix_track)].mute = true;
         session_.history.reset(p);
     }
     ready_ = true;

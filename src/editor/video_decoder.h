@@ -16,6 +16,7 @@ struct MediaInfo {
     int rotation = 0;                   // degrees clockwise: 0, 90, 180, 270
     std::vector<int> audio_streams;
     std::vector<std::string> audio_names;  // labels for the user, in the same order
+    int mix_track = -1;                    // place of the ready sum of the other tracks, if there is one
 };
 
 // A frame in ordinary memory (NV12, P010 or planar YUV), shown during [pts, end).

@@ -20,6 +20,7 @@ namespace ps {
 struct AudioTrackInfo {
     int64_t id = 0;
     std::string label;
+    bool mix = false;       // the sum of the other tracks
 };
 
 struct ViewerState {

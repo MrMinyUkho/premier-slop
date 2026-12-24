@@ -1,6 +1,7 @@
 #include "viewer/audio_graph.h"
 
 #include <format>
+#include <string_view>
 
 namespace ps {
 std::string build_mix_graph(const std::vector<int64_t>& ids) {
@@ -12,15 +13,22 @@ std::string build_mix_graph(const std::vector<int64_t>& ids) {
     return g;
 }
 
-bool first_is_mix(const std::vector<std::string>& labels) {
-    if (labels.size() < 3) return false;
-    for (const char* name : {"Mix", "mix", "MIX"}) if (labels[0] == track_label(0, name)) return true;
-    return false;
+// "app-12" with the prefix "app-" -> "12". Empty if it is something else.
+static std::string number_after(const std::string& name, std::string_view prefix) {
+    if (!name.starts_with(prefix)) return {};
+    const std::string n = name.substr(prefix.size());
+    return n.empty() || n[0] == '0' || n.find_first_not_of("0123456789") != n.npos ? std::string{} : n;
 }
 
-std::string track_label(size_t index, std::string name) {
-    if (name == "SoundHandler" || name == "Core Media Audio") name.clear();
+TrackName describe_track(size_t index, const std::string& handler, const std::string& title) {
+    if (handler == "mix") return {"Микс", true};
+    const std::string own = title == handler ? std::string{} : title;
+    if (handler == "other") return {own.empty() ? "Остальной звук" : own};
+    if (const auto n = number_after(handler, "app-"); !n.empty()) return {own.empty() ? "Приложение " + n : own};
+    if (const auto n = number_after(handler, "mic-"); !n.empty()) return {own.empty() ? "Микрофон " + n : own};
+    std::string name = title.empty() ? handler : title;
+    if (name == "SoundHandler" || name == "Core Media Audio") name.clear();  // written by muxers
     const std::string number = std::format("Дорожка {}", index + 1);
-    return name.empty() ? number : std::format("{}: {}", number, name);
+    return {name.empty() ? number : std::format("{}: {}", number, name)};
 }
 }  // namespace ps

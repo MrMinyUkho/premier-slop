@@ -76,9 +76,15 @@ bool VideoDecoder::open(const std::string& path, bool hardware, std::string& err
     for (unsigned i = 0; i < f->nb_streams; ++i)
         if (f->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
             const AVDictionary* m = f->streams[i]->metadata;
-            const AVDictionaryEntry* e = av_dict_get(m, "title", nullptr, 0);
-            if (!e || !*e->value) e = av_dict_get(m, "handler_name", nullptr, 0);
-            info_.audio_names.push_back(track_label(info_.audio_streams.size(), e ? e->value : ""));
+            const auto tag = [&](const char* key) {
+                const AVDictionaryEntry* e = av_dict_get(m, key, nullptr, 0);
+                return std::string(e ? e->value : "");
+            };
+            std::string title = tag("title");
+            if (title.empty()) title = tag("name");  // the title of an MP4 track
+            const TrackName n = describe_track(info_.audio_streams.size(), tag("handler_name"), title);
+            if (n.mix && info_.mix_track < 0) info_.mix_track = int(info_.audio_streams.size());
+            info_.audio_names.push_back(n.label);
             info_.audio_streams.push_back(int(i));
         }
     const int v = av_find_best_stream(f, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);

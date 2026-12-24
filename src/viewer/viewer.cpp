@@ -179,21 +179,23 @@ void Viewer::step_frame(int d) { command({d < 0 ? "frame-back-step" : "frame-ste
 void Viewer::set_speed(double s) { set("speed", std::format("{}", s)); }
 void Viewer::set_volume(float v) { set("volume", std::format("{}", v)); }
 
-static bool has_mix(const std::vector<AudioTrackInfo>& tracks) {
-    std::vector<std::string> labels;
-    for (const auto& t : tracks) labels.push_back(t.label);
-    return first_is_mix(labels);
+// The track with the ready sum, if there is something else besides it.
+static const AudioTrackInfo* ready_mix(const std::vector<AudioTrackInfo>& tracks) {
+    if (tracks.size() > 1)
+        for (const auto& t : tracks) if (t.mix) return &t;
+    return nullptr;
 }
 
 void Viewer::set_audio(int64_t id) {
     std::vector<int64_t> ids;
     {
         std::lock_guard lock(m_);
-        for (const auto& t : state_.audio) ids.push_back(t.id);
-        if (ids.size() < 2) return;
-        if (has_mix(state_.audio)) ids.erase(ids.begin());
+        if (state_.audio.size() < 2) return;
+        const AudioTrackInfo* mix = ready_mix(state_.audio);
+        for (const auto& t : state_.audio) if (&t != mix) ids.push_back(t.id);
         state_.audio_id = id;
     }
+    if (id == 0 && ids.size() == 1) id = ids[0];  // one track besides the ready sum
     if (id == 0) {
         set("aid", "no");  // a track cannot be selected and used by the graph at the same time
         set("lavfi-complex", build_mix_graph(ids));
@@ -300,10 +302,15 @@ std::vector<AudioTrackInfo> Viewer::read_audio_tracks() {
             const mpv_node& t = list.u.list->values[i];
             const mpv_node* id = find(t, "id");
             if (text(t, "type") != "audio" || !id || id->format != MPV_FORMAT_INT64) continue;
-            std::string name = text(t, "title");
-            if (name.empty())
-                if (const mpv_node* meta = find(t, "metadata")) name = text(*meta, "handler_name");
-            out.push_back({id->u.int64, track_label(out.size(), name)});
+            std::string handler, title = text(t, "title");
+            if (const mpv_node* meta = find(t, "metadata")) {
+                handler = text(*meta, "handler_name");
+                if (handler.empty()) handler = text(*meta, "HANDLER_NAME");  // MKV
+                if (title.empty()) title = text(*meta, "name");              // MP4
+            }
+            TrackName n = describe_track(out.size(), handler, title);
+            log::info("audio track {}: {} ({})", id->u.int64, handler, n.label);
+            out.push_back({id->u.int64, std::move(n.label), n.mix});
         }
     }
     mpv.free_node_contents(&list);
@@ -314,13 +321,13 @@ void Viewer::on_preloaded() {
     auto tracks = read_audio_tracks();
     std::vector<int64_t> ids;
     for (const auto& t : tracks) ids.push_back(t.id);
-    const bool ready_mix = has_mix(tracks);
-    const std::string graph = mix_audio_ && !ready_mix ? build_mix_graph(ids) : std::string{};
+    const AudioTrackInfo* mix = ready_mix(tracks);
+    const std::string graph = mix_audio_ && !mix ? build_mix_graph(ids) : std::string{};
     // Always set both: the previous file could have left its own graph or track number.
     ok(mpv.set_property_string(mpv_, "lavfi-complex", graph.c_str()), "lavfi-complex");
-    ok(mpv.set_property_string(mpv_, "aid", !graph.empty() ? "no" : ready_mix ? std::to_string(ids[0]).c_str() : "auto"), "aid");
+    ok(mpv.set_property_string(mpv_, "aid", !graph.empty() ? "no" : mix ? std::to_string(mix->id).c_str() : "auto"), "aid");
     std::lock_guard lock(m_);
-    state_.audio_id = graph.empty() && !ids.empty() ? ids[0] : 0;
+    state_.audio_id = !graph.empty() || ids.empty() ? 0 : mix ? mix->id : ids[0];
     state_.audio = std::move(tracks);
 }
 

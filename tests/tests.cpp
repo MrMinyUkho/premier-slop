@@ -56,12 +56,13 @@ static void test_audio_graph() {
     const std::string g = build_mix_graph({1, 2, 5});
     CHECK(g.starts_with("[aid1][aid2][aid5]amix=inputs=3:normalize=0"));
     CHECK(g.ends_with("[ao]"));
-    const auto labels = [](std::vector<std::string> names) {
-        for (size_t i = 0; i < names.size(); ++i) names[i] = track_label(i, names[i]);
-        return first_is_mix(names);
-    };
-    CHECK(labels({"Mix", "Application", "Other apps", "Microphone"}) && labels({"mix", "", ""}));
-    CHECK(!labels({"Mix", "Mic"}) && !labels({"Game", "Mix", "Mic"}) && !labels({"Mixer", "a", "b"}) && !labels({}));
+    const auto label = [](const char* handler, const char* title = "") { return describe_track(1, handler, title).label; };
+    CHECK(describe_track(0, "mix", "mix").mix && !describe_track(0, "app-1", "mix").mix && !describe_track(0, "Mix", "Mix").mix);
+    CHECK(label("mix") == "Микс" && label("other", "other") == "Остальной звук");
+    CHECK(label("app-1", "app-1") == "Приложение 1" && label("app-12") == "Приложение 12" && label("app-2", "Discord") == "Discord");
+    CHECK(label("mic-1") == "Микрофон 1" && label("mic-2", "Yeti") == "Yeti");
+    CHECK(label("app-") == "Дорожка 2: app-" && label("mic-01") == "Дорожка 2: mic-01" && label("app-1x") == "Дорожка 2: app-1x");
+    CHECK(label("SoundHandler") == "Дорожка 2" && label("") == "Дорожка 2" && label("SoundHandler", "Chat") == "Дорожка 2: Chat");
 }
 
 static void test_folder_list() {
